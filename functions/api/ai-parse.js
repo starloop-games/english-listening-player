@@ -1,0 +1,168 @@
+const AI_SYSTEM_PROMPT = `你是一位专业的英语听力试卷结构化助手。请从用户提供的试卷内容中提取出听力朗读内容与参考答案，并严格输出合法的 JSON 对象（不要输出任何 markdown 标记或额外解释）。
+JSON 格式要求如下：
+{
+  "title": "试卷标题",
+  "sections": [
+    {
+      "id": "sec-1",
+      "shortTitle": "A. 单词",
+      "items": [
+        {
+          "id": "L1",
+          "display": "展示给家长核对的英文原文（若对话包含A和B与问题Q，请保留 A: ... B: ... Q: ... 格式以便系统自动分男女声）",
+          "speak": "实际需要朗读的纯英文文本（去掉中文翻译与题号）",
+          "repeat": 2,
+          "gap": 3,
+          "pause": 5
+        }
+      ]
+    }
+  ],
+  "answerText": "提取出的全部参考答案与中文解析（若原卷没有答案则写“原卷未附带参考答案”）"
+}
+注意：
+1. 仔细阅读试卷顶部的中文考试说明（如“每个单词读两遍，间隔3秒”、“短文整篇读两遍，再依次读问题”），把对应的 repeat（重复次数）、gap（遍间秒数）、pause（答题停顿秒数）准确填入每道题。
+2. 如果是对话题（包含 A 和 B 以及问题 Q），请把整组对话和问题合并为同一个 item，保留 A: / B: / Q: 前缀。
+3. 如果是短文理解题，先生成一个 id 为“短文朗读”的 item 放整篇短文，再依次生成后面每个问题的 item。
+4. 绝不能把参考答案放进 items 的 speak 字段里。`;
+
+function jsonResp(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+        status,
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store'
+        }
+    });
+}
+
+function getBeijingDateKey() {
+    const now = new Date(Date.now() + 8 * 3600 * 1000);
+    return now.toISOString().slice(0, 10);
+}
+
+async function getAndIncrementDailyUsage(ip, limit) {
+    const dateKey = getBeijingDateKey();
+    const safeIp = String(ip || 'unknown').replace(/[^a-zA-Z0-9:._-]/g, '_');
+    const cacheKey = new Request(`https://rate-limit.internal/ai-parse/${dateKey}/${safeIp}`);
+    const cache = caches.default;
+
+    let count = 0;
+    try {
+        const hit = await cache.match(cacheKey);
+        if (hit) {
+            const data = await hit.json();
+            count = Number(data.count) || 0;
+        }
+    } catch (_) {}
+
+    if (count >= limit) {
+        return { allowed: false, used: count, limit, remaining: 0 };
+    }
+
+    const nextCount = count + 1;
+    try {
+        await cache.put(
+            cacheKey,
+            new Response(JSON.stringify({ count: nextCount }), {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'public, max-age=86400'
+                }
+            })
+        );
+    } catch (_) {}
+
+    return {
+        allowed: true,
+        used: nextCount,
+        limit,
+        remaining: Math.max(0, limit - nextCount)
+    };
+}
+
+export async function onRequestPost({ request, env }) {
+    const apiKey = (env.DEEPSEEK_API_KEY || '').trim();
+    if (!apiKey) {
+        return jsonResp({ error: '后台尚未配置 DEEPSEEK_API_KEY 环境变量' }, 503);
+    }
+
+    const dailyLimit = Math.max(1, parseInt(env.DAILY_AI_LIMIT || '10', 10) || 10);
+    const clientIp =
+        request.headers.get('CF-Connecting-IP') ||
+        (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+        'unknown';
+
+    let body;
+    try {
+        body = await request.json();
+    } catch (_) {
+        return jsonResp({ error: '请求体不是有效的 JSON' }, 400);
+    }
+
+    const text = String(body?.text || '').trim();
+    if (!text) {
+        return jsonResp({ error: '请提供需要识别的试卷文本内容' }, 400);
+    }
+    if (text.length > 30000) {
+        return jsonResp({ error: '单次提交文本过长（超过 30000 字），请分段导入' }, 400);
+    }
+
+    const quota = await getAndIncrementDailyUsage(clientIp, dailyLimit);
+    if (!quota.allowed) {
+        return jsonResp(
+            {
+                error: `今日 AI 智能识卷次数已用完（${quota.used}/${quota.limit}），明天 0 点自动恢复；您仍可继续使用免费本地规则解析`,
+                used: quota.used,
+                limit: quota.limit,
+                remaining: 0
+            },
+            429
+        );
+    }
+
+    const model = (env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
+    const baseUrl = (env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1').trim().replace(/\/+$/, '');
+
+    try {
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+                model,
+                temperature: 0.1,
+                messages: [
+                    { role: 'system', content: AI_SYSTEM_PROMPT },
+                    { role: 'user', content: `以下是试卷内容：\n\n${text}` }
+                ]
+            })
+        });
+
+        if (!res.ok) {
+            const errTxt = await res.text();
+            return jsonResp({ error: `DeepSeek 接口返回错误 (${res.status}): ${errTxt.slice(0, 120)}` }, 502);
+        }
+
+        const data = await res.json();
+        const rawOut = data?.choices?.[0]?.message?.content || '';
+        const cleaned = rawOut.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned);
+
+        if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+            return jsonResp({ error: 'AI 未能提取出有效的听力题目结构' }, 422);
+        }
+
+        return jsonResp({
+            ok: true,
+            result: parsed,
+            used: quota.used,
+            limit: quota.limit,
+            remaining: quota.remaining
+        });
+    } catch (e) {
+        return jsonResp({ error: `AI 解析失败：${e?.message || '请稍后重试'}` }, 500);
+    }
+}

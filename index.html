@@ -1214,7 +1214,7 @@
                 <button class="btn-top btn-top-import" onclick="openImportModal()">📄 导入新卷</button>
                 <button class="btn-top btn-top-lib" onclick="openLibraryModal()">📚 试卷库 <span id="lib-count-badge">(1)</span></button>
                 <button class="btn-top btn-top-ans" onclick="openAnswerModal()">🔑 参考答案</button>
-                <button class="btn-top btn-top-cfg" onclick="openSettingsModal()">⚙️ 云端与AI</button>
+                <button class="btn-top btn-top-cfg" onclick="openSettingsModal()">🏠 家庭口令</button>
             </div>
         </div>
     </header>
@@ -1435,6 +1435,14 @@
             </div>
 
             <div class="modal-body">
+                <div class="cfg-card" style="padding:10px 12px; background:#eef2ff; border-color:#c7d2fe;">
+                    <div style="font-size:12px; font-weight:800; color:var(--primary-text);">🎁 输入好友分享码领取单套卷子（自由选用，不混库）</div>
+                    <div style="display:flex; gap:8px;">
+                        <input id="lib-share-code-input" type="text" class="text-input" style="flex:1; padding:7px 10px; text-transform:uppercase; letter-spacing:1px;" placeholder="输入6位分享码，如 K7P3N9">
+                        <button class="lib-btn-play" style="padding:7px 14px; white-space:nowrap;" onclick="claimExamByShareCode()">领取卷子</button>
+                    </div>
+                </div>
+
                 <div class="lib-toolbar">
                     <input id="lib-search-input" type="text" class="text-input" style="flex:1; padding:8px 12px;" placeholder="🔍 搜索试卷名称..." oninput="renderLibraryList()">
                     <button id="btn-manual-sync" class="btn-top btn-top-lib" style="padding:8px 11px;" onclick="manualCloudSync()">🔄 同步云端</button>
@@ -1488,26 +1496,75 @@
     </div>
 
     <!-- ============================================================ -->
-    <!-- 弹窗 4：⚙️ 云端同步 (Supabase) 与 AI 智能识卷配置 -->
+    <!-- 弹窗 4：🏠 家庭口令与云端 AI 状态 -->
     <!-- ============================================================ -->
     <div id="settings-modal" class="modal-backdrop hidden">
         <div class="modal-panel">
             <div class="modal-head">
-                <h3 class="modal-title">⚙️ 云端同步与 AI 识卷配置</h3>
+                <h3 class="modal-title">🏠 家庭专属题库口令</h3>
                 <button class="btn-close" onclick="closeSettingsModal()" aria-label="关闭">✕</button>
             </div>
 
             <div class="modal-body">
-                <!-- 区块 1：Supabase 多设备云同步 -->
+                <!-- 区块 1：单口令分家题库（极简主入口） -->
                 <div class="cfg-card" style="background:#ecfdf5; border-color:#a7f3d0;">
                     <h4>
-                        <span>☁️ 家庭多设备云同步 (Supabase)</span>
-                        <button type="button" style="background:none; color:#065f46; font-size:11px; text-decoration:underline; font-weight:800;" onclick="toggleSqlHelper()">查看建表 SQL</button>
+                        <span>🔑 输入家庭口令（各家题库完全隔离）</span>
                     </h4>
-                    <p>配置后，手机上传的试卷会自动同步到女儿的平板或电脑。完全免费。</p>
+                    <p>每家起一个自己的专属口令（如 <strong>momo2026</strong>）。家人手机和平板填同一个口令即可同步题库；朋友填他家自己的口令，彼此完全独立不串库。</p>
 
-                    <div id="sql-helper-box" class="hidden" style="display:flex; flex-direction:column; gap:6px;">
-                        <div class="sql-box" id="supabase-sql-code">create table if not exists listening_exams (
+                    <div>
+                        <label class="field-label" for="cfg-family-code">我家专属口令（2~32位字母/数字/汉字）</label>
+                        <input id="cfg-family-code" type="text" class="text-input" placeholder="例如：momo2026 或 墨墨家">
+                    </div>
+                    <div style="display:flex; gap:8px;">
+                        <button type="button" class="btn-full" style="background:#059669;" onclick="saveAndSwitchFamilyCode()">进入 / 切换我家题库</button>
+                        <button type="button" class="btn-modal btn-modal-cancel" style="white-space:nowrap;" onclick="exitFamilyCode()">退出</button>
+                    </div>
+                    <div id="backend-cloud-status" style="font-size:11px; color:#065f46; font-weight:700;">正在检测云端服务状态...</div>
+                </div>
+
+                <!-- 区块 2：后台自带 AI 状态 -->
+                <div class="cfg-card" style="background:#eef2ff; border-color:#c7d2fe;">
+                    <h4>🤖 AI 智能识卷引擎</h4>
+                    <p id="backend-ai-status">正在检测后台自带 AI 状态...</p>
+                </div>
+
+                <!-- 区块 3：高级折叠（自备个人 AI 或独立 Supabase） -->
+                <details class="cfg-card" style="background:#ffffff;">
+                    <summary style="cursor:pointer; font-size:12px; font-weight:800; color:var(--text-sub);">⚙️ 高级选项（普通家长无需填写：自备拍照识图 Key / 独立数据库）</summary>
+                    <div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
+                        <div>
+                            <label class="field-label" for="cfg-ai-provider">自备 AI 接口类型（填后优先使用自备密钥，如 Gemini 拍照识卷）</label>
+                            <select id="cfg-ai-provider" class="select-input" onchange="onAiProviderChange()">
+                                <option value="gemini">Google Gemini（支持拍照识卷 + 文档整理）</option>
+                                <option value="deepseek">DeepSeek（文本/Word/PDF智能整理）</option>
+                                <option value="openai_compat">豆包 / 通义千问 / OpenAI 兼容接口</option>
+                            </select>
+                        </div>
+                        <div id="cfg-ai-endpoint-wrap" class="hidden">
+                            <label class="field-label" for="cfg-ai-endpoint">自定义接口地址 (Base URL)</label>
+                            <input id="cfg-ai-endpoint" type="url" class="text-input" placeholder="https://ark.cn-beijing.volces.com/api/v3">
+                        </div>
+                        <div>
+                            <label class="field-label" for="cfg-ai-key">自备 API Key（留空则直接使用后台自带 DeepSeek）</label>
+                            <input id="cfg-ai-key" type="password" class="text-input" placeholder="留空即可使用后台自带 AI">
+                        </div>
+                        <div>
+                            <label class="field-label" for="cfg-ai-model">模型名称 (Model Name)</label>
+                            <input id="cfg-ai-model" type="text" class="text-input" value="gemini-2.5-flash">
+                        </div>
+                        <button type="button" class="btn-full" style="background:var(--primary);" onclick="saveAndTestAi()">保存自备 AI 配置</button>
+
+                        <hr style="border:none; border-top:1px dashed var(--border-color);">
+
+                        <div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <span style="font-size:12px; font-weight:700; color:var(--text-sub);">自建独立 Supabase（留空则使用后台统一云库）</span>
+                                <button type="button" style="background:none; color:#065f46; font-size:11px; text-decoration:underline; font-weight:800;" onclick="toggleSqlHelper()">查看建表 SQL</button>
+                            </div>
+                            <div id="sql-helper-box" class="hidden" style="display:flex; flex-direction:column; gap:6px; margin-bottom:8px;">
+                                <div class="sql-box" id="supabase-sql-code">create table if not exists listening_exams (
   id text primary key,
   family_code text not null,
   title text not null,
@@ -1515,57 +1572,24 @@
   source_type text,
   payload jsonb not null
 );
-alter table listening_exams enable row level security;
-create policy "family_access" on listening_exams for all using (true) with check (true);</div>
-                        <button type="button" class="lib-btn-mini" style="background:#065f46; color:#fff; padding:6px;" onclick="copySqlCode()">📋 一键复制建表 SQL（粘贴到 Supabase SQL Editor 运行）</button>
+create table if not exists listening_shares (
+  code text primary key,
+  title text not null,
+  created_at bigint not null,
+  payload jsonb not null
+);</div>
+                                <button type="button" class="lib-btn-mini" style="background:#065f46; color:#fff; padding:6px;" onclick="copySqlCode()">📋 一键复制建表 SQL</button>
+                            </div>
+                            <label class="field-label" for="cfg-sb-url">Supabase Project URL（选填）</label>
+                            <input id="cfg-sb-url" type="url" class="text-input" placeholder="留空即用后台统一云端">
+                        </div>
+                        <div>
+                            <label class="field-label" for="cfg-sb-key">Supabase Anon Key（选填）</label>
+                            <input id="cfg-sb-key" type="password" class="text-input" placeholder="留空即用后台统一云端">
+                        </div>
+                        <button type="button" class="btn-full" style="background:#334155;" onclick="saveAndTestSupabase()">保存独立数据库配置</button>
                     </div>
-
-                    <div>
-                        <label class="field-label" for="cfg-sb-url">Supabase Project URL</label>
-                        <input id="cfg-sb-url" type="url" class="text-input" placeholder="https://xxxx.supabase.co">
-                    </div>
-                    <div>
-                        <label class="field-label" for="cfg-sb-key">Supabase Anon Key (public)</label>
-                        <input id="cfg-sb-key" type="password" class="text-input" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...">
-                    </div>
-                    <div>
-                        <label class="field-label" for="cfg-family-code">家庭同步码（全家人填一样的暗号即可互通）</label>
-                        <input id="cfg-family-code" type="text" class="text-input" placeholder="例如：zhang-family-2026">
-                    </div>
-                    <button type="button" class="btn-full" style="background:#059669;" onclick="saveAndTestSupabase()">保存并测试云端同步</button>
-                </div>
-
-                <!-- 区块 2：AI 万能识卷引擎 -->
-                <div class="cfg-card" style="background:#eef2ff; border-color:#c7d2fe;">
-                    <h4>🤖 AI 万能识卷与拍照 OCR 引擎</h4>
-                    <p>填入任意大模型 API Key 后，支持拍照识卷、多栏乱排版自动提取，并精准 inference 每题重复次数与停顿秒数。</p>
-
-                    <div>
-                        <label class="field-label" for="cfg-ai-provider">AI 接口类型</label>
-                        <select id="cfg-ai-provider" class="select-input" onchange="onAiProviderChange()">
-                            <option value="gemini">Google Gemini（推荐 · 支持拍照识卷 + 文档整理）</option>
-                            <option value="deepseek">DeepSeek（支持超强文本/Word/PDF智能整理）</option>
-                            <option value="openai_compat">豆包 / 通义千问 / OpenAI 兼容接口</option>
-                        </select>
-                    </div>
-
-                    <div id="cfg-ai-endpoint-wrap" class="hidden">
-                        <label class="field-label" for="cfg-ai-endpoint">自定义接口地址 (Base URL)</label>
-                        <input id="cfg-ai-endpoint" type="url" class="text-input" placeholder="https://ark.cn-beijing.volces.com/api/v3">
-                    </div>
-
-                    <div>
-                        <label class="field-label" for="cfg-ai-key">API Key</label>
-                        <input id="cfg-ai-key" type="password" class="text-input" placeholder="填入您的 API Key">
-                    </div>
-
-                    <div>
-                        <label class="field-label" for="cfg-ai-model">模型名称 (Model Name)</label>
-                        <input id="cfg-ai-model" type="text" class="text-input" value="gemini-2.5-flash">
-                    </div>
-
-                    <button type="button" class="btn-full" style="background:var(--primary);" onclick="saveAndTestAi()">保存并测试 AI 接口</button>
-                </div>
+                </details>
             </div>
 
             <div class="modal-foot">
@@ -1575,39 +1599,33 @@ create policy "family_access" on listening_exams for all using (true) with check
     </div>
 
     <!-- ============================================================ -->
-    <!-- 弹窗 5：🔗 分享给家人 & 部署指南 -->
+    <!-- 弹窗 5：🔗 分享给家人与好友 -->
     <!-- ============================================================ -->
     <div id="share-modal" class="modal-backdrop hidden">
         <div class="modal-panel">
             <div class="modal-head">
-                <h3 class="modal-title">🔗 分享给家人 & 永久上线</h3>
+                <h3 class="modal-title">🔗 分享给家人与好友</h3>
                 <button class="btn-close" onclick="closeShareModal()" aria-label="关闭">✕</button>
             </div>
 
             <div class="modal-body">
-                <!-- 1. 家庭设备一键配置链接 -->
-                <div class="cfg-card" style="background:#ecfdf5; border-color:#a7f3d0;">
-                    <h4>✨ 方式一：生成“家庭云同步”一键配置链接</h4>
-                    <p>把您填好的云同步地址和家庭同步码打包进网址 <code>#cfg=...</code>，发给女儿的平板或爱人手机，点开自动连上同一个云端题库，免去重复输入密钥！</p>
-                    <button type="button" class="btn-full" style="background:#059669;" onclick="copyMagicConfigLink()">🪄 复制家庭设备免配置链接</button>
-                </div>
-
-                <!-- 2. 当前单套试卷链接 -->
+                <!-- 1. 分享单套卷子给朋友（生成6位分享码） -->
                 <div class="cfg-card" style="background:#eef2ff; border-color:#c7d2fe;">
-                    <h4>📄 方式二：分享当前这一套试卷链接</h4>
-                    <p>即使对方没有配置云同步，也可以直接把当前播放的这套卷子编码进链接发给同学家长。</p>
-                    <button type="button" class="btn-full" style="background:var(--primary);" onclick="copyShareExamLink()">🔗 复制当前试卷链接</button>
+                    <h4>🎁 方式一：把当前这套卷子分享给同学家长</h4>
+                    <p>生成 <strong>6 位专属分享码</strong>和短链接。朋友拿到后可自由选择直接听或存入他家自己的题库，绝不会看到你家其他卷子。</p>
+                    <div id="share-code-result-box" class="hidden" style="background:#fff; border:1px solid #c7d2fe; border-radius:10px; padding:10px; text-align:center;">
+                        <div style="font-size:11px; color:var(--text-sub);">本套试卷 6 位分享码</div>
+                        <div id="share-code-display" style="font-size:24px; font-weight:900; letter-spacing:4px; color:var(--primary); margin:4px 0;">------</div>
+                    </div>
+                    <button type="button" class="btn-full" style="background:var(--primary);" onclick="createAndCopyShareCode()">🎁 生成并复制本卷分享码</button>
+                    <button type="button" class="lib-btn-mini" style="width:100%; padding:8px;" onclick="copyShareExamLink()">🔗 备用：复制离线超长直连（不依赖云端）</button>
                 </div>
 
-                <!-- 3. GitHub + Cloudflare Pages 部署 -->
-                <div class="cfg-card">
-                    <h4>🌐 方式三：部署到 GitHub + Cloudflare Pages</h4>
-                    <ol>
-                        <li>点击下方按钮复制完整网页源码</li>
-                        <li>打开 GitHub 新建仓库 → 点 <strong>Create new file</strong>，文件名填 <code>index.html</code> 粘贴提交</li>
-                        <li>登录 <strong>Cloudflare Pages</strong> 关联该 GitHub 仓库部署，即可获得国内秒开、微信直接打开的永久 HTTPS 网址</li>
-                    </ol>
-                    <button type="button" class="btn-full" style="background:#0f172a;" onclick="copyFullSource()">📋 一键复制完整网页源码</button>
+                <!-- 2. 分享给自己家人/孩子平板 -->
+                <div class="cfg-card" style="background:#ecfdf5; border-color:#a7f3d0;">
+                    <h4>🏠 方式二：同步给自家平板 / 爱人手机</h4>
+                    <p>生成带有你家专属口令的免输密码链接，发给女儿平板一点即同步你家全部题库（不泄露任何 API 密钥）。</p>
+                    <button type="button" class="btn-full" style="background:#059669;" onclick="copyMagicConfigLink()">🪄 复制自家平板一键同步链接</button>
                 </div>
             </div>
         </div>
@@ -1755,9 +1773,17 @@ create policy "family_access" on listening_exams for all using (true) with check
                 if (raw) Object.assign(def, JSON.parse(raw));
             } catch (e) {}
 
-            // 检查是否通过 #cfg=... 家庭一键配置链接打开
+            // 检查是否通过 #family=... 免输口令链接或 #cfg=... 链接打开
             try {
-                if (window.location.hash && window.location.hash.startsWith('#cfg=')) {
+                if (window.location.hash && window.location.hash.startsWith('#family=')) {
+                    const fc = decodeURIComponent(window.location.hash.slice(8)).trim();
+                    if (fc.length >= 2) {
+                        def.familyCode = fc;
+                        localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(def));
+                        history.replaceState(null, '', window.location.pathname + window.location.search);
+                        setTimeout(() => showToast(`🏠 已自动进入家庭口令：${fc}`), 400);
+                    }
+                } else if (window.location.hash && window.location.hash.startsWith('#cfg=')) {
                     const b64 = window.location.hash.slice(5);
                     const decoded = JSON.parse(decodeURIComponent(escape(atob(b64))));
                     if (decoded && typeof decoded === 'object') {
@@ -1853,6 +1879,7 @@ create policy "family_access" on listening_exams for all using (true) with check
 
         const state = {
             config: initConfig,
+            backend: { checked: false, aiReady: false, cloudReady: false, dailyLimit: 10 },
             library: initBundle.library,
             currentExamId: initBundle.currentRecord.id,
             currentExamTitle: initBundle.currentRecord.title,
@@ -2451,7 +2478,51 @@ create policy "family_access" on listening_exams for all using (true) with check
         // ============================================================
         // 5. 界面渲染与基础控制
         // ============================================================
-        function init() {
+        async function detectBackendServices() {
+            try {
+                const res = await fetch('/api/status', { cache: 'no-store' });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.ok) {
+                        state.backend = {
+                            checked: true,
+                            aiReady: Boolean(data.aiReady),
+                            cloudReady: Boolean(data.cloudReady),
+                            dailyLimit: Number(data.dailyLimit) || 10
+                        };
+                    }
+                }
+            } catch (e) {
+                state.backend.checked = true;
+            }
+            updateSyncStatusBadge();
+            refreshBackendStatusTexts();
+        }
+
+        function refreshBackendStatusTexts() {
+            const cloudEl = document.getElementById('backend-cloud-status');
+            if (cloudEl) {
+                if (state.backend.cloudReady) {
+                    cloudEl.textContent = '✅ 后台统一云库已就绪：只需填写上面的家庭口令即可多设备同步！';
+                } else if (state.config.sbUrl && state.config.sbKey) {
+                    cloudEl.textContent = '✅ 已使用您自填的独立 Supabase 数据库';
+                } else {
+                    cloudEl.textContent = 'ℹ️ 当前为纯静态托管模式（部署到 Cloudflare Pages 并配置环境变量后即可免配置云同步）';
+                }
+            }
+            const aiEl = document.getElementById('backend-ai-status');
+            if (aiEl) {
+                if (hasPersonalAiKey()) {
+                    aiEl.textContent = `✅ 当前优先使用您自备的 ${state.config.aiProvider.toUpperCase()} API Key。`;
+                } else if (state.backend.aiReady) {
+                    aiEl.textContent = `✅ 后台已自带 DeepSeek 智能识卷（无需填密钥，每人每天免费识卷 ${state.backend.dailyLimit} 次）。`;
+                } else {
+                    aiEl.textContent = '⚡ 当前默认使用免费本地规则解析；部署到 Cloudflare Pages 并配置 DEEPSEEK_API_KEY 后将自动开启后台自带 AI。';
+                }
+            }
+        }
+
+        async function init() {
             persistLibraryToStorage();
             rebuildQueue();
             renderSectionTabs();
@@ -2460,18 +2531,42 @@ create policy "family_access" on listening_exams for all using (true) with check
             updateCardUI();
             setupDragAndDrop();
 
-            // 如果已配置 Supabase，启动时静默从云端拉取最新家庭试卷库
+            await detectBackendServices();
+
+            // 如果通过 #share=XXXXXX 分享码链接打开，自动领取该套卷子
+            if (window.location.hash && window.location.hash.startsWith('#share=')) {
+                const code = decodeURIComponent(window.location.hash.slice(7)).trim().toUpperCase();
+                history.replaceState(null, '', window.location.pathname + window.location.search);
+                if (code) {
+                    await claimExamByShareCode(code);
+                }
+            }
+
+            // 如果已配置家庭口令且云端就绪，启动时静默拉取自己家专属题库
             if (isSupabaseConfigured()) {
                 pullLibraryFromSupabase(true);
             }
         }
 
+        function hasPersonalSupabase() {
+            return Boolean(state.config.sbUrl && state.config.sbKey);
+        }
+
+        function useBackendCloud() {
+            return Boolean(state.backend.cloudReady && !hasPersonalSupabase());
+        }
+
         function isSupabaseConfigured() {
-            return Boolean(state.config.sbUrl && state.config.sbKey && state.config.familyCode);
+            const hasCode = Boolean(state.config.familyCode && state.config.familyCode.trim().length >= 2);
+            return Boolean(hasCode && (state.backend.cloudReady || hasPersonalSupabase()));
+        }
+
+        function hasPersonalAiKey() {
+            return Boolean(state.config.aiKey && state.config.aiKey.trim().length > 5);
         }
 
         function isAiConfigured() {
-            return Boolean(state.config.aiKey && state.config.aiKey.trim().length > 5);
+            return Boolean(hasPersonalAiKey() || state.backend.aiReady);
         }
 
         function updateSyncStatusBadge(stateOverride) {
@@ -2487,7 +2582,9 @@ create policy "family_access" on listening_exams for all using (true) with check
 
             if (isSupabaseConfigured()) {
                 pill.classList.add('synced');
-                pill.textContent = `☁️ 已同步 (${state.config.familyCode})`;
+                pill.textContent = `🏠 ${state.config.familyCode} · 云同步`;
+            } else if (state.backend.cloudReady) {
+                pill.textContent = '🔑 点此输入家庭口令';
             } else {
                 pill.textContent = '📱 仅本地存储';
             }
@@ -2715,28 +2812,40 @@ create policy "family_access" on listening_exams for all using (true) with check
             if (!isSupabaseConfigured() || record.isDefault) return;
             updateSyncStatusBadge('syncing');
             try {
-                const row = {
-                    id: record.id,
-                    family_code: state.config.familyCode.trim(),
-                    title: record.title,
-                    created_at: record.createdAt,
-                    source_type: record.sourceType || '导入',
-                    payload: {
-                        sections: record.sections,
-                        answerText: record.answerText
-                    }
-                };
-                const res = await fetch(getSupabaseBaseRestUrl(), {
-                    method: 'POST',
-                    headers: getSupabaseHeaders(),
-                    body: JSON.stringify(row)
-                });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                if (useBackendCloud()) {
+                    const res = await fetch('/api/exams', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            familyCode: state.config.familyCode.trim(),
+                            exam: record
+                        })
+                    });
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                } else {
+                    const row = {
+                        id: record.id,
+                        family_code: state.config.familyCode.trim(),
+                        title: record.title,
+                        created_at: record.createdAt,
+                        source_type: record.sourceType || '导入',
+                        payload: {
+                            sections: record.sections,
+                            answerText: record.answerText
+                        }
+                    };
+                    const res = await fetch(getSupabaseBaseRestUrl(), {
+                        method: 'POST',
+                        headers: getSupabaseHeaders(),
+                        body: JSON.stringify(row)
+                    });
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                }
                 record.cloudSynced = true;
                 persistLibraryToStorage();
                 updateSyncStatusBadge();
             } catch (e) {
-                console.warn('Supabase push error:', e);
+                console.warn('Cloud push error:', e);
                 updateSyncStatusBadge();
             }
         }
@@ -2746,70 +2855,90 @@ create policy "family_access" on listening_exams for all using (true) with check
             try {
                 const fc = encodeURIComponent(state.config.familyCode.trim());
                 const idParam = encodeURIComponent(examId);
-                await fetch(`${getSupabaseBaseRestUrl()}?id=eq.${idParam}&family_code=eq.${fc}`, {
-                    method: 'DELETE',
-                    headers: getSupabaseHeaders()
-                });
+                if (useBackendCloud()) {
+                    await fetch(`/api/exams?familyCode=${fc}&id=${idParam}`, { method: 'DELETE' });
+                } else {
+                    await fetch(`${getSupabaseBaseRestUrl()}?id=eq.${idParam}&family_code=eq.${fc}`, {
+                        method: 'DELETE',
+                        headers: getSupabaseHeaders()
+                    });
+                }
             } catch (e) {}
         }
 
-        async function pullLibraryFromSupabase(silent = false) {
+        async function pullLibraryFromSupabase(silent = false, replaceCloudOnly = false) {
             if (!isSupabaseConfigured()) return false;
             updateSyncStatusBadge('syncing');
             try {
                 const fc = encodeURIComponent(state.config.familyCode.trim());
-                const res = await fetch(`${getSupabaseBaseRestUrl()}?family_code=eq.${fc}&order=created_at.desc`, {
-                    method: 'GET',
-                    headers: getSupabaseHeaders()
-                });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const rows = await res.json();
-                if (Array.isArray(rows)) {
-                    const localMap = new Map(state.library.map(r => [r.id, r]));
+                let cloudExams = [];
 
-                    // 将云端拉取到的记录合并进来
-                    rows.forEach(row => {
-                        if (row && row.id && row.payload && Array.isArray(row.payload.sections)) {
-                            localMap.set(row.id, {
-                                id: row.id,
-                                title: row.title,
-                                sourceType: row.source_type || '云端试卷',
-                                createdAt: Number(row.created_at) || Date.now(),
-                                isDefault: false,
-                                cloudSynced: true,
-                                sections: row.payload.sections,
-                                answerText: row.payload.answerText || '暂无参考答案'
-                            });
-                        }
+                if (useBackendCloud()) {
+                    const res = await fetch(`/api/exams?familyCode=${fc}`, { cache: 'no-store' });
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+                    cloudExams = Array.isArray(data.exams) ? data.exams : [];
+                } else {
+                    const res = await fetch(`${getSupabaseBaseRestUrl()}?family_code=eq.${fc}&order=created_at.desc`, {
+                        method: 'GET',
+                        headers: getSupabaseHeaders()
                     });
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const rows = await res.json();
+                    cloudExams = (Array.isArray(rows) ? rows : [])
+                        .filter(row => row && row.id && row.payload && Array.isArray(row.payload.sections))
+                        .map(row => ({
+                            id: row.id,
+                            title: row.title,
+                            sourceType: row.source_type || '云端试卷',
+                            createdAt: Number(row.created_at) || Date.now(),
+                            isDefault: false,
+                            cloudSynced: true,
+                            sections: row.payload.sections,
+                            answerText: row.payload.answerText || '暂无参考答案'
+                        }));
+                }
 
-                    // 把本地尚未同步上云的非默认试卷也推送到云端
+                // 切换家庭口令时，彻底清空上一家的卷子，防止不同家庭之间串库
+                const baseList = replaceCloudOnly
+                    ? [createDefaultManualRecord()]
+                    : state.library;
+
+                const localMap = new Map(baseList.map(r => [r.id, r]));
+                cloudExams.forEach(item => localMap.set(item.id, item));
+
+                if (!replaceCloudOnly) {
                     for (const rec of state.library) {
                         if (!rec.isDefault && !rec.cloudSynced) {
                             await pushExamToSupabase(rec);
                         }
                     }
+                }
 
-                    const merged = Array.from(localMap.values()).sort((a, b) => {
-                        if (a.isDefault) return 1;
-                        if (b.isDefault) return -1;
-                        return (b.createdAt || 0) - (a.createdAt || 0);
-                    });
+                const merged = Array.from(localMap.values()).sort((a, b) => {
+                    if (a.isDefault) return 1;
+                    if (b.isDefault) return -1;
+                    return (b.createdAt || 0) - (a.createdAt || 0);
+                });
 
-                    state.library = merged;
+                state.library = merged;
+                if (replaceCloudOnly) {
+                    applyExamRecord(state.library[0], false);
+                } else {
                     persistLibraryToStorage();
                     updateExamBannerUI();
-                    if (!document.getElementById('library-modal').classList.contains('hidden')) {
-                        renderLibraryList();
-                    }
+                }
+
+                if (!document.getElementById('library-modal').classList.contains('hidden')) {
+                    renderLibraryList();
                 }
                 updateSyncStatusBadge();
-                if (!silent) showToast(`☁️ 云端同步完成，当前共 ${state.library.length} 份试卷`);
+                if (!silent) showToast(`🏠 已同步「${state.config.familyCode}」专属题库（共 ${state.library.length} 份）`);
                 return true;
             } catch (e) {
-                console.warn('Supabase pull error:', e);
+                console.warn('Cloud pull error:', e);
                 updateSyncStatusBadge();
-                if (!silent) showToast('云端同步失败，请检查 Supabase URL、Key 或建表 SQL');
+                if (!silent) showToast(`云端同步失败：${e?.message || '请稍后重试'}`);
                 return false;
             }
         }
@@ -2856,6 +2985,26 @@ JSON 格式要求如下：
 4. 绝不能把参考答案放进 items 的 speak 字段里。`;
 
         async function parseWithConfiguredAi({ text = '', imageBase64 = '', imageMime = 'image/jpeg' }) {
+            // 优先：用户未填自备 Key 且非图片 OCR，直接走后台自带 DeepSeek（每人每天限 10 次）
+            if (!hasPersonalAiKey() && state.backend.aiReady) {
+                if (imageBase64) {
+                    throw new Error('后台自带的 DeepSeek 仅支持 Word/PDF/文本；拍照识图可在“🏠 家庭口令 → 高级选项”填写个人 Gemini Key');
+                }
+                const res = await fetch('/api/ai-parse', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data?.error || `后台 AI 解析失败 (${res.status})`);
+                }
+                if (typeof data.remaining === 'number') {
+                    showToast(`🤖 DeepSeek 识卷完成（今日剩余 ${data.remaining}/${data.limit} 次）`);
+                }
+                return parseAiJsonOutput(JSON.stringify(data.result));
+            }
+
             const { aiProvider, aiEndpoint, aiKey, aiModel } = state.config;
             const key = aiKey.trim();
 
@@ -2958,12 +3107,15 @@ JSON 格式要求如下：
         function openImportModal() {
             const banner = document.getElementById('import-ai-banner');
             const bannerTxt = document.getElementById('import-ai-status-text');
-            if (isAiConfigured()) {
+            if (hasPersonalAiKey()) {
                 banner.className = 'ai-status-banner on';
-                bannerTxt.textContent = `🤖 AI 智能识卷已就绪（${state.config.aiProvider.toUpperCase()}）`;
+                bannerTxt.textContent = `🤖 自备 AI 已就绪（${state.config.aiProvider.toUpperCase()}）`;
+            } else if (state.backend.aiReady) {
+                banner.className = 'ai-status-banner on';
+                bannerTxt.textContent = `🤖 后台自带 DeepSeek 识卷已就绪（每日免费 ${state.backend.dailyLimit} 次）`;
             } else {
                 banner.className = 'ai-status-banner off';
-                bannerTxt.textContent = '⚡ 当前为本地规则解析（支持 Word/PDF/粘贴）';
+                bannerTxt.textContent = '⚡ 当前为免费本地规则解析（支持 Word/PDF/粘贴）';
             }
             document.getElementById('import-modal').classList.remove('hidden');
         }
@@ -3644,7 +3796,8 @@ JSON 格式要求如下：
                                 <button class="lib-btn-play ${isCurrent ? 'is-current' : ''}" onclick="selectExamFromLibrary('${rec.id}')">
                                     ${isCurrent ? '▶ 从第1题重播' : '▶ 调取此卷'}
                                 </button>
-                                <div style="display:flex; gap:6px;">
+                                <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                                    <button class="lib-btn-mini" style="background:var(--primary-soft); color:var(--primary-text);" onclick="createAndCopyShareCode('${rec.id}')">🎁 分享码</button>
                                     <button class="lib-btn-mini" onclick="toggleRenameRow('${rec.id}')">✏️ 重命名</button>
                                     ${rec.isDefault ? '' : `<button class="lib-btn-mini lib-btn-del" onclick="deleteExamFromLibrary('${rec.id}')">🗑️ 删除</button>`}
                                 </div>
@@ -3800,7 +3953,127 @@ JSON 格式要求如下：
             document.getElementById('cfg-ai-key').value = state.config.aiKey || '';
             document.getElementById('cfg-ai-model').value = state.config.aiModel || 'gemini-2.5-flash';
             onAiProviderChange(true);
+            refreshBackendStatusTexts();
             document.getElementById('settings-modal').classList.remove('hidden');
+        }
+
+        async function saveAndSwitchFamilyCode() {
+            const newCode = document.getElementById('cfg-family-code').value.trim();
+            if (newCode.length < 2) {
+                showToast('请输入至少 2 位的家庭专属口令');
+                return;
+            }
+            const prevCode = (state.config.familyCode || '').trim();
+            const isSwitchingFamily = Boolean(prevCode && prevCode !== newCode);
+            state.config.familyCode = newCode;
+            saveConfigToStorage();
+            updateSyncStatusBadge();
+
+            if (!state.backend.cloudReady && !hasPersonalSupabase()) {
+                showToast(`已保存口令「${newCode}」（当前为纯静态模式，上线 Cloudflare Pages 后自动开启云同步）`);
+                closeSettingsModal();
+                return;
+            }
+
+            const ok = await pullLibraryFromSupabase(false, isSwitchingFamily);
+            if (ok) closeSettingsModal();
+        }
+
+        function exitFamilyCode() {
+            state.config.familyCode = '';
+            saveConfigToStorage();
+            state.library = [createDefaultManualRecord()];
+            applyExamRecord(state.library[0], false);
+            updateSyncStatusBadge();
+            refreshBackendStatusTexts();
+            document.getElementById('cfg-family-code').value = '';
+            showToast('已退出当前家庭口令，恢复为默认示例题库');
+        }
+
+        async function createAndCopyShareCode(examId) {
+            const target = examId
+                ? state.library.find(r => r.id === examId)
+                : {
+                    title: state.currentExamTitle,
+                    sections: state.sections,
+                    answerText: state.answerText
+                };
+            if (!target || !Array.isArray(target.sections) || target.sections.length === 0) {
+                showToast('当前试卷为空，无法分享');
+                return;
+            }
+
+            if (!state.backend.cloudReady) {
+                copyShareExamLink();
+                showToast('当前为离线模式，已复制离线直连分享给好友');
+                return;
+            }
+
+            showToast('⏳ 正在生成 6 位分享码...');
+            try {
+                const res = await fetch('/api/exams?action=share', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ exam: target })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.shareCode) {
+                    throw new Error(data?.error || `HTTP ${res.status}`);
+                }
+                const code = data.shareCode;
+                const box = document.getElementById('share-code-result-box');
+                const disp = document.getElementById('share-code-display');
+                if (box && disp) {
+                    disp.textContent = code;
+                    box.classList.remove('hidden');
+                }
+                const baseUrl = window.location.href.split('#')[0];
+                const shareLink = `${baseUrl}#share=${code}`;
+                const msg = `🎧 分享一套英语听力卷《${target.title}》\n打开网址：${shareLink}\n或在“试卷库”输入6位分享码：${code}`;
+                copyTextToClipboard(msg, `🎁 分享码 ${code} 及短链接已复制！直接发微信给好友即可`);
+            } catch (e) {
+                showToast(`生成分享码失败：${e?.message || '请稍后重试'}`);
+            }
+        }
+
+        async function claimExamByShareCode(codeFromHash) {
+            const inputEl = document.getElementById('lib-share-code-input');
+            const rawCode = (codeFromHash || (inputEl ? inputEl.value : '') || '').trim().toUpperCase();
+            if (!rawCode) {
+                showToast('请输入 6 位分享码');
+                return;
+            }
+            if (!state.backend.cloudReady) {
+                showToast('6 位分享码功能需部署到 Cloudflare Pages 后使用');
+                return;
+            }
+            showToast(`⏳ 正在获取分享码 ${rawCode} 的试卷...`);
+            try {
+                const res = await fetch(`/api/exams?shareCode=${encodeURIComponent(rawCode)}`, { cache: 'no-store' });
+                const data = await res.json();
+                if (!res.ok || !data.exam) {
+                    throw new Error(data?.error || '未找到该分享码');
+                }
+                const rec = data.exam;
+                const saveToMyLib = confirm(
+                    `🎁 找到好友分享的试卷：《${rec.title}》\n\n` +
+                    `点击【确定】将它收进我家题库并立刻播放；\n` +
+                    `点击【取消】仅本次直接试听（不存入我家题库）。`
+                );
+                if (saveToMyLib) {
+                    state.library.unshift(rec);
+                    applyExamRecord(rec, false);
+                    pushExamToSupabase(rec);
+                    showToast(`✅ 已将《${rec.title}》收入我家题库`);
+                } else {
+                    applyExamRecord(rec, false);
+                    showToast(`🎧 正在试听《${rec.title}》（未存入自家题库）`);
+                }
+                if (inputEl) inputEl.value = '';
+                closeLibraryModal();
+            } catch (e) {
+                showToast(`领取失败：${e?.message || '请核对分享码'}`);
+            }
         }
 
         function closeSettingsModal() {
@@ -3893,19 +4166,29 @@ JSON 格式要求如下：
         }
 
         function copyMagicConfigLink() {
-            if (!isSupabaseConfigured()) {
-                showToast('请先在“⚙️ 云端与AI”配置好家庭云同步信息');
+            const fc = (state.config.familyCode || '').trim();
+            if (!fc) {
+                showToast('请先点击顶部“🏠 家庭口令”填好你家的专属口令');
                 return;
             }
             try {
-                // 仅打包家庭云同步参数（默认不暴露个人付费 AI Key，确保发给家人或平板安全）
+                const baseUrl = window.location.href.split('#')[0];
+                if (useBackendCloud()) {
+                    const fullUrl = `${baseUrl}#family=${encodeURIComponent(fc)}`;
+                    copyTextToClipboard(fullUrl, `🪄 已复制「${fc}」一键同步链接！发给自家平板点开即用`);
+                    return;
+                }
+                if (!hasPersonalSupabase()) {
+                    const fullUrl = `${baseUrl}#family=${encodeURIComponent(fc)}`;
+                    copyTextToClipboard(fullUrl, `🪄 已复制「${fc}」家庭口令链接！`);
+                    return;
+                }
                 const safeCfg = {
                     sbUrl: state.config.sbUrl,
                     sbKey: state.config.sbKey,
-                    familyCode: state.config.familyCode
+                    familyCode: fc
                 };
                 const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(safeCfg))));
-                const baseUrl = window.location.href.split('#')[0];
                 const fullUrl = `${baseUrl}#cfg=${encoded}`;
                 copyTextToClipboard(fullUrl, '🪄 家庭免配置链接已复制！发给女儿平板打开即可自动云同步');
             } catch (e) {
