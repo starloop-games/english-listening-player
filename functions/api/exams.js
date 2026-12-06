@@ -14,13 +14,11 @@ function getSbConfig(env) {
     if (!url || !key) return null;
     const headers = {
         'apikey': key,
+        'Authorization': `Bearer ${key}`,
+        'User-Agent': 'english-listening-player-worker/1.0',
         'Content-Type': 'application/json',
         'Prefer': 'resolution=merge-duplicates'
     };
-    // 旧版 JWT (service_role / anon) 需要 Authorization Bearer；新版 sb_secret_ / sb_publishable_ 仅用 apikey
-    if (!key.startsWith('sb_')) {
-        headers['Authorization'] = `Bearer ${key}`;
-    }
     return { url, headers };
 }
 
@@ -60,7 +58,10 @@ export async function onRequestGet({ request, env }) {
                 `${sb.url}/rest/v1/listening_shares?code=eq.${encodeURIComponent(shareCode)}&limit=1`,
                 { method: 'GET', headers: sb.headers }
             );
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+            const errTxt = await res.text();
+            throw new Error(`HTTP ${res.status} ${errTxt.slice(0, 120)}`);
+        }
             const rows = await res.json();
             if (!Array.isArray(rows) || rows.length === 0) {
                 return jsonResp({ error: '未找到该分享码对应的试卷，请核对是否输错' }, 404);
@@ -95,7 +96,10 @@ export async function onRequestGet({ request, env }) {
             `${sb.url}/rest/v1/listening_exams?family_code=eq.${encodeURIComponent(familyCode)}&order=created_at.desc`,
             { method: 'GET', headers: sb.headers }
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+            const errTxt = await res.text();
+            throw new Error(`HTTP ${res.status} ${errTxt.slice(0, 120)}`);
+        }
         const rows = await res.json();
         const exams = (Array.isArray(rows) ? rows : [])
             .filter(r => r && r.id && r.payload && Array.isArray(r.payload.sections))
@@ -219,7 +223,10 @@ export async function onRequestDelete({ request, env }) {
             `${sb.url}/rest/v1/listening_exams?id=eq.${encodeURIComponent(examId)}&family_code=eq.${encodeURIComponent(familyCode)}`,
             { method: 'DELETE', headers: sb.headers }
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+            const errTxt = await res.text();
+            throw new Error(`HTTP ${res.status} ${errTxt.slice(0, 120)}`);
+        }
         return jsonResp({ ok: true });
     } catch (e) {
         return jsonResp({ error: `删除云端试卷失败：${e?.message || '网络异常'}` }, 502);
