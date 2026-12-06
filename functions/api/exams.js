@@ -12,15 +12,16 @@ function getSbConfig(env) {
     const url = (env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const key = (env.SUPABASE_KEY || '').trim();
     if (!url || !key) return null;
-    return {
-        url,
-        headers: {
-            'apikey': key,
-            'Authorization': `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            'Prefer': 'resolution=merge-duplicates'
-        }
+    const headers = {
+        'apikey': key,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates'
     };
+    // 旧版 JWT (service_role / anon) 需要 Authorization Bearer；新版 sb_secret_ / sb_publishable_ 仅用 apikey
+    if (!key.startsWith('sb_')) {
+        headers['Authorization'] = `Bearer ${key}`;
+    }
+    return { url, headers };
 }
 
 function sanitizeFamilyCode(raw) {
