@@ -1879,7 +1879,7 @@ create table if not exists listening_shares (
 
         const state = {
             config: initConfig,
-            backend: { checked: false, aiReady: false, cloudReady: false, dailyLimit: 10 },
+            backend: { checked: false, aiReady: false, cloudReady: false, ttsReady: false, dailyLimit: 10 },
             library: initBundle.library,
             currentExamId: initBundle.currentRecord.id,
             currentExamTitle: initBundle.currentRecord.title,
@@ -1907,11 +1907,13 @@ create table if not exists listening_shares (
             activeChunkIdx: -1
         };
 
+        let activeAudioRate = 1.0;
+
         sharedAudio.addEventListener('loadedmetadata', () => {
-            sharedAudio.playbackRate = state.speed;
+            sharedAudio.playbackRate = activeAudioRate;
         });
         sharedAudio.addEventListener('play', () => {
-            sharedAudio.playbackRate = state.speed;
+            sharedAudio.playbackRate = activeAudioRate;
         });
 
         function unlockAudioChannel() {
@@ -2018,7 +2020,7 @@ create table if not exists listening_shares (
             return result;
         }
 
-        function playUrlOnSharedAudio(url, token, timeoutMs = 4500) {
+        function playUrlOnSharedAudio(url, token, loadTimeoutMs = 6000, applyPlaybackRate = true) {
             return new Promise((resolve, reject) => {
                 if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
                     return reject(new Error('ABORTED'));
@@ -2027,6 +2029,7 @@ create table if not exists listening_shares (
                 let settled = false;
                 const cleanup = () => {
                     clearTimeout(timeoutTimer);
+                    sharedAudio.onplaying = null;
                     sharedAudio.onended = null;
                     sharedAudio.onerror = null;
                 };
@@ -2046,14 +2049,17 @@ create table if not exists listening_shares (
                     reject(new Error(code));
                 };
 
-                const timeoutTimer = setTimeout(() => finishErr('TIMEOUT'), timeoutMs);
+                // 仅在加载阶段计时，一旦开始发声即取消超时，避免长句子被中途截断
+                const timeoutTimer = setTimeout(() => finishErr('TIMEOUT'), loadTimeoutMs);
+                sharedAudio.onplaying = () => clearTimeout(timeoutTimer);
                 sharedAudio.onended = finishOk;
                 sharedAudio.onerror = () => finishErr('MEDIA_ERR');
 
                 try {
+                    activeAudioRate = applyPlaybackRate ? state.speed : 1.0;
                     sharedAudio.pause();
                     sharedAudio.src = url;
-                    sharedAudio.playbackRate = state.speed;
+                    sharedAudio.playbackRate = activeAudioRate;
                     const p = sharedAudio.play();
                     if (p && typeof p.catch === 'function') {
                         p.catch(err => {
@@ -2067,6 +2073,16 @@ create table if not exists listening_shares (
             });
         }
 
+        function hasHighQualityBrowserVoice() {
+            try {
+                if (typeof window.speechSynthesis === 'undefined' || !window.speechSynthesis) return false;
+                const voices = window.speechSynthesis.getVoices() || [];
+                return voices.some(v => /^en[-_]/i.test(v.lang) && /Natural|Online|Enhanced|Premium/i.test(v.name));
+            } catch (e) {
+                return false;
+            }
+        }
+
         function pickSystemVoiceForRole(role) {
             try {
                 if (typeof window.speechSynthesis === 'undefined' || !window.speechSynthesis) return null;
@@ -2074,22 +2090,30 @@ create table if not exists listening_shares (
                 const enVoices = voices.filter(v => /^en[-_]/i.test(v.lang));
                 if (enVoices.length === 0) return null;
 
-                if (state.voiceMode === 'role') {
-                    if (role === 'M') {
-                        const male = enVoices.find(v => /Guy|Christopher|Daniel|Alex|David|Mark|Arthur|Male/i.test(v.name));
-                        if (male) return male;
-                    } else if (role === 'F') {
-                        const female = enVoices.find(v => /Jenny|Aria|Samantha|Zira|Libby|Sonia|Female/i.test(v.name));
-                        if (female) return female;
+                // 优先筛选微软 Natural / 苹果 Enhanced 高清人声
+                const hq = enVoices.filter(v => /Natural|Online|Enhanced|Premium/i.test(v.name));
+                const pool = hq.length > 0 ? hq : enVoices;
+
+                if (state.voiceMode === 'uk') {
+                    const ukPool = pool.filter(v => /en[-_]GB/i.test(v.lang));
+                    if (ukPool.length > 0) {
+                        if (role === 'M') {
+                            return ukPool.find(v => /Ryan|Thomas|Daniel|George|Arthur|Male/i.test(v.name)) || ukPool[0];
+                        }
+                        return ukPool.find(v => /Sonia|Libby|Maisie|Hazel|Serena|Kate|Female/i.test(v.name)) || ukPool[0];
                     }
-                } else if (state.voiceMode === 'uk') {
-                    const uk = enVoices.find(v => /en[-_]GB/i.test(v.lang));
-                    if (uk) return uk;
                 } else {
-                    const us = enVoices.find(v => /en[-_]US/i.test(v.lang));
-                    if (us) return us;
+                    const usPool = pool.filter(v => /en[-_]US/i.test(v.lang));
+                    const targetPool = usPool.length > 0 ? usPool : pool;
+                    if (role === 'M') {
+                        return targetPool.find(v => /Guy|Andrew|Brian|Christopher|Eric|Steffan|Alex|David|Mark|Male/i.test(v.name)) || targetPool[0];
+                    }
+                    if (role === 'F') {
+                        return targetPool.find(v => /Jenny|Ava|Aria|Emma|Michelle|Samantha|Zira|Female/i.test(v.name)) || targetPool[0];
+                    }
+                    return targetPool.find(v => /Aria|Jenny|Ava|Samantha/i.test(v.name)) || targetPool[0];
                 }
-                return enVoices[0];
+                return pool[0];
             } catch (e) {
                 return null;
             }
@@ -2159,12 +2183,32 @@ create table if not exists listening_shares (
         }
 
         /**
-         * 双音色路由朗读：
-         * 男女分角色模式下：女声 (F) 走清晰美音女声，男声 (M) 走沉稳英音男声，
-         * 确保手机、平板、微信端不用配置任何语音包也能听出明显的一女一男对比！
+         * 三层高清外教音色路由：
+         * 1. 优先走 Cloudflare 后端 /api/tts（微软 Azure 神经网络真人语音，iPad/iPhone/安卓/微信全平台一致高清，美英音与男女声一耳朵分明）；
+         * 2. 未配置 Azure 时，若本机浏览器自带微软 Natural / 苹果 Enhanced 高清人声，优先使用；
+         * 3. 最终回退有道词典与系统默认语音，永不失声。
          */
         async function speakRoleChunk(chunk, token) {
-            let accentType = 2; // 2 = 美音女声, 1 = 英音男声
+            if (state.backend.ttsReady) {
+                const ttsUrl = `/api/tts?text=${encodeURIComponent(chunk.text)}&mode=${encodeURIComponent(state.voiceMode)}&role=${encodeURIComponent(chunk.role || 'N')}&rate=${encodeURIComponent(state.speed)}`;
+                try {
+                    await playUrlOnSharedAudio(ttsUrl, token, 7000, false);
+                    return;
+                } catch (e) {
+                    if (e.message === 'ABORTED') throw e;
+                }
+            }
+
+            if (hasHighQualityBrowserVoice()) {
+                try {
+                    await speakWithBrowserVoice(chunk, token);
+                    return;
+                } catch (e) {
+                    if (e.message === 'ABORTED') throw e;
+                }
+            }
+
+            let accentType = 2; // 2 = 美音, 1 = 英音
             let googleLang = 'en-US';
 
             if (state.voiceMode === 'uk') {
@@ -2174,7 +2218,6 @@ create table if not exists listening_shares (
                 accentType = 2;
                 googleLang = 'en-US';
             } else {
-                // 男女分角色模式
                 if (chunk.role === 'M') {
                     accentType = 1;
                     googleLang = 'en-GB';
@@ -2188,7 +2231,7 @@ create table if not exists listening_shares (
             const route2 = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${googleLang}&q=${encodeURIComponent(chunk.text)}`;
 
             try {
-                await playUrlOnSharedAudio(route1, token, 4500);
+                await playUrlOnSharedAudio(route1, token, 5000, true);
                 return;
             } catch (e) {
                 if (e.message === 'ABORTED') throw e;
@@ -2196,14 +2239,14 @@ create table if not exists listening_shares (
 
             await waitWithToken(220, token);
             try {
-                await playUrlOnSharedAudio(route1, token, 4500);
+                await playUrlOnSharedAudio(route1, token, 5000, true);
                 return;
             } catch (e) {
                 if (e.message === 'ABORTED') throw e;
             }
 
             try {
-                await playUrlOnSharedAudio(route2, token, 4500);
+                await playUrlOnSharedAudio(route2, token, 5000, true);
                 return;
             } catch (e) {
                 if (e.message === 'ABORTED') throw e;
@@ -2488,6 +2531,7 @@ create table if not exists listening_shares (
                             checked: true,
                             aiReady: Boolean(data.aiReady),
                             cloudReady: Boolean(data.cloudReady),
+                            ttsReady: Boolean(data.ttsReady),
                             dailyLimit: Number(data.dailyLimit) || 10
                         };
                     }
@@ -2497,6 +2541,12 @@ create table if not exists listening_shares (
             }
             updateSyncStatusBadge();
             refreshBackendStatusTexts();
+            const foot = document.querySelector('.footer-note');
+            if (foot) {
+                foot.textContent = state.backend.ttsReady
+                    ? '🎙️ 微软外教高清神经网络语音已开启 · 美/英音与男女声分明 · 家庭云同步'
+                    : '支持男女分角色对话 · AI智能识卷 · 家庭云同步';
+            }
         }
 
         function refreshBackendStatusTexts() {
@@ -2738,7 +2788,10 @@ create table if not exists listening_shares (
 
         function setSpeed(val) {
             state.speed = val;
-            sharedAudio.playbackRate = val;
+            if (!state.backend.ttsReady) {
+                activeAudioRate = val;
+                sharedAudio.playbackRate = val;
+            }
             document.querySelectorAll('.btn-speed').forEach(b => b.classList.remove('active'));
             const idKey = val === 1.0 ? 'speed-1' : `speed-${val}`;
             const target = document.getElementById(idKey);
