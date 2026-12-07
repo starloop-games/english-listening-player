@@ -2190,9 +2190,10 @@ create table if not exists listening_shares (
          */
         async function speakRoleChunk(chunk, token) {
             if (state.backend.ttsReady) {
-                const ttsUrl = `/api/tts?text=${encodeURIComponent(chunk.text)}&mode=${encodeURIComponent(state.voiceMode)}&role=${encodeURIComponent(chunk.role || 'N')}&rate=${encodeURIComponent(state.speed)}`;
+                const isAzure = state.backend.ttsProvider === 'azure';
+                const ttsUrl = `/api/tts?text=${encodeURIComponent(chunk.text)}&mode=${encodeURIComponent(state.voiceMode)}&role=${encodeURIComponent(chunk.role || 'N')}${isAzure ? `&rate=${encodeURIComponent(state.speed)}` : ''}`;
                 try {
-                    await playUrlOnSharedAudio(ttsUrl, token, 7000, false);
+                    await playUrlOnSharedAudio(ttsUrl, token, 9000, !isAzure);
                     return;
                 } catch (e) {
                     if (e.message === 'ABORTED') throw e;
@@ -2532,6 +2533,7 @@ create table if not exists listening_shares (
                             aiReady: Boolean(data.aiReady),
                             cloudReady: Boolean(data.cloudReady),
                             ttsReady: Boolean(data.ttsReady),
+                            ttsProvider: data.ttsProvider || null,
                             dailyLimit: Number(data.dailyLimit) || 10
                         };
                     }
@@ -2543,9 +2545,13 @@ create table if not exists listening_shares (
             refreshBackendStatusTexts();
             const foot = document.querySelector('.footer-note');
             if (foot) {
-                foot.textContent = state.backend.ttsReady
-                    ? '🎙️ 微软外教高清神经网络语音已开启 · 美/英音与男女声分明 · 家庭云同步'
-                    : '支持男女分角色对话 · AI智能识卷 · 家庭云同步';
+                if (state.backend.ttsProvider === 'azure') {
+                    foot.textContent = '🎙️ 微软外教高清神经网络语音已开启 · 美/英音与男女声分明 · 家庭云同步';
+                } else if (state.backend.ttsProvider === 'dashscope') {
+                    foot.textContent = '🎙️ 阿里云高清真人语音已开启 · 男女分角色清晰播报 · 家庭云同步';
+                } else {
+                    foot.textContent = '支持男女分角色对话 · AI智能识卷 · 家庭云同步';
+                }
             }
         }
 
@@ -2788,7 +2794,7 @@ create table if not exists listening_shares (
 
         function setSpeed(val) {
             state.speed = val;
-            if (!state.backend.ttsReady) {
+            if (state.backend.ttsProvider !== 'azure') {
                 activeAudioRate = val;
                 sharedAudio.playbackRate = val;
             }
