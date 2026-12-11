@@ -1354,24 +1354,30 @@
                     <button id="itab-paste" class="import-tab-btn" onclick="switchImportTab('paste')">📝 粘贴文字</button>
                 </div>
 
-                <!-- 方式 A：Word / PDF 文件上传 -->
+                <!-- 方式 A：Word / PDF 文件上传（原生 label 触发，兼容 iPhone/iPad/安卓/微信） -->
                 <div id="ipanel-doc">
-                    <div id="upload-dropzone" class="upload-dropzone" onclick="document.getElementById('exam-file-input').click()">
-                        <input id="exam-file-input" type="file" accept=".docx,.pdf,.txt" class="hidden" onchange="handleDocFileUpload(event)">
+                    <label id="upload-dropzone" for="exam-file-input" class="upload-dropzone" style="display:block; position:relative;">
+                        <input id="exam-file-input" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" style="position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; z-index:-1;" onchange="handleDocFileUpload(event)">
                         <div class="upload-icon">📄</div>
-                        <div id="upload-file-title" class="upload-main-txt">点击选择 Word (.docx) 或 PDF (.pdf)</div>
+                        <div id="upload-file-title" class="upload-main-txt">点击选择 PDF (.pdf) 或 Word (.docx)</div>
                         <div class="upload-sub-txt">自动提取题目并剥离参考答案，播报绝不剧透</div>
+                    </label>
+                    <div style="margin-top:8px; text-align:center;">
+                        <label for="exam-file-input-any" style="display:inline-block; font-size:12px; color:var(--primary-text); text-decoration:underline; cursor:pointer; font-weight:700;">
+                            手机里 PDF 呈灰色选不了？点这里不限格式选择文件
+                            <input id="exam-file-input-any" type="file" style="position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; z-index:-1;" onchange="handleDocFileUpload(event)">
+                        </label>
                     </div>
                 </div>
 
                 <!-- 方式 B：拍照 / 截图识卷 -->
                 <div id="ipanel-photo" class="hidden">
-                    <div class="upload-dropzone" onclick="document.getElementById('exam-photo-input').click()">
-                        <input id="exam-photo-input" type="file" accept="image/*" class="hidden" onchange="handlePhotoUpload(event)">
+                    <label for="exam-photo-input" class="upload-dropzone" style="display:block; position:relative;">
+                        <input id="exam-photo-input" type="file" accept="image/*" style="position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; z-index:-1;" onchange="handlePhotoUpload(event)">
                         <div class="upload-icon">📸</div>
                         <div id="upload-photo-title" class="upload-main-txt">点击拍照或选择试卷截图</div>
-                        <div class="upload-sub-txt">需在“⚙️ 云端与AI”配置支持识图的 AI 密钥（如 Gemini）</div>
-                    </div>
+                        <div class="upload-sub-txt">需在“🏠 家庭口令 → 高级选项”配置支持识图的 AI 密钥（如 Gemini）</div>
+                    </label>
                 </div>
 
                 <!-- 方式 C：文本粘贴 -->
@@ -3215,25 +3221,32 @@ JSON 格式要求如下：
 
         async function processDocFile(file) {
             const titleEl = document.getElementById('upload-file-title');
-            const name = file.name.toLowerCase();
-            const baseTitle = file.name.replace(/\.(docx|pdf|txt)$/i, '').trim();
-            titleEl.textContent = `⏳ 正在解析：${file.name}...`;
+            const name = (file.name || '').toLowerCase();
+            const mime = (file.type || '').toLowerCase();
+            const baseTitle = (file.name || '导入试卷').replace(/\.(docx|pdf|txt)$/i, '').trim() || '导入试卷';
+            titleEl.textContent = `⏳ 正在读取：${file.name || '文件'}...`;
 
             try {
+                const buf = await file.arrayBuffer();
+                const head = new Uint8Array(buf.slice(0, 8));
+                const isPdfMagic = head.length >= 4 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46; // %PDF
+                const isZipMagic = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04; // PK..
+
                 let rawText = '';
                 let sourceType = '文档';
-                if (name.endsWith('.docx')) {
-                    sourceType = 'Word';
-                    rawText = await extractTextFromDocx(await file.arrayBuffer());
-                } else if (name.endsWith('.pdf')) {
+                if (name.endsWith('.pdf') || mime.includes('pdf') || isPdfMagic) {
                     sourceType = 'PDF';
-                    rawText = await extractTextFromPdf(await file.arrayBuffer());
-                } else if (name.endsWith('.txt')) {
+                    titleEl.textContent = `⏳ 正在解析 PDF 文字：${file.name}...`;
+                    rawText = await extractTextFromPdfWithFallback(buf);
+                } else if (name.endsWith('.docx') || mime.includes('wordprocessingml') || isZipMagic) {
+                    sourceType = 'Word';
+                    rawText = await extractTextFromDocx(buf);
+                } else if (name.endsWith('.txt') || mime.startsWith('text/')) {
                     sourceType = '文本';
-                    rawText = await file.text();
+                    rawText = new TextDecoder('utf-8').decode(buf);
                 } else {
-                    titleEl.textContent = '点击选择 Word (.docx) 或 PDF (.pdf)';
-                    showToast('请选择 .docx、.pdf 或 .txt 文件');
+                    titleEl.textContent = '点击选择 PDF (.pdf) 或 Word (.docx)';
+                    showToast('请选择 PDF (.pdf)、Word (.docx) 或纯文本 (.txt) 文件');
                     return;
                 }
 
@@ -3406,6 +3419,68 @@ JSON 格式要求如下：
             }
             if (cur.trim()) lines.push(cur.trim());
             return lines.join('\n');
+        }
+
+        let pdfjsLoadPromise = null;
+        function loadPdfJsLib() {
+            if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+            if (pdfjsLoadPromise) return pdfjsLoadPromise;
+            pdfjsLoadPromise = new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                script.src = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
+                script.async = true;
+                script.onload = () => {
+                    if (window.pdfjsLib) {
+                        window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                            'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+                        resolve(window.pdfjsLib);
+                    } else {
+                        reject(new Error('pdfjsLib unavailable'));
+                    }
+                };
+                script.onerror = () => reject(new Error('pdf.js CDN load failed'));
+                document.head.appendChild(script);
+            });
+            return pdfjsLoadPromise;
+        }
+
+        async function extractTextFromPdfWithFallback(arrayBuffer) {
+            // 优先使用标准 pdf.js 提取（兼容 Word/WPS/手机导出的各类中英文字体 PDF）
+            try {
+                const pdfjs = await loadPdfJsLib();
+                const loadingTask = pdfjs.getDocument({
+                    data: new Uint8Array(arrayBuffer.slice(0)),
+                    useSystemFonts: true
+                });
+                const pdf = await loadingTask.promise;
+                const pages = [];
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    const page = await pdf.getPage(p);
+                    const content = await page.getTextContent();
+                    const lines = [];
+                    let curLine = '';
+                    let lastY = null;
+                    for (const item of content.items) {
+                        const str = item.str || '';
+                        const y = item.transform ? Math.round(item.transform[5]) : null;
+                        if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+                            if (curLine.trim()) lines.push(curLine.trim());
+                            curLine = str;
+                        } else {
+                            curLine += (curLine && str && !curLine.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+                        }
+                        if (y !== null) lastY = y;
+                    }
+                    if (curLine.trim()) lines.push(curLine.trim());
+                    pages.push(lines.join('\n'));
+                }
+                const fullText = pages.join('\n').trim();
+                if (fullText) return fullText;
+            } catch (e) {
+                console.warn('pdf.js fallback to native parser:', e);
+            }
+            // 离线或 CDN 不可用时，回退本地原生 PDF 解析器
+            return extractTextFromPdf(arrayBuffer);
         }
 
         async function extractTextFromPdf(arrayBuffer) {
