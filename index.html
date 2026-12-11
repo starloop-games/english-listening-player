@@ -3276,10 +3276,7 @@ JSON 格式要求如下：
 
         async function renderPdfToImages(arrayBuffer, maxPages = 6, titleEl = null) {
             const pdfjs = await loadPdfJsLib();
-            const pdf = await pdfjs.getDocument({
-                data: new Uint8Array(arrayBuffer.slice(0)),
-                useSystemFonts: true
-            }).promise;
+            const pdf = await pdfjs.getDocument(buildPdfDocumentOptions(arrayBuffer)).promise;
             const total = Math.min(pdf.numPages, maxPages);
             const images = [];
             for (let p = 1; p <= total; p++) {
@@ -3516,36 +3513,58 @@ JSON 格式要求如下：
         }
 
         let pdfjsLoadPromise = null;
+        const PDFJS_CDN_BASES = [
+            'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174',
+            'https://unpkg.com/pdfjs-dist@3.11.174'
+        ];
+        let activePdfjsBase = PDFJS_CDN_BASES[0];
+
+        function loadScriptUrl(src) {
+            return new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                script.src = src;
+                script.async = true;
+                script.onload = resolve;
+                script.onerror = () => reject(new Error('load failed: ' + src));
+                document.head.appendChild(script);
+            });
+        }
+
         function loadPdfJsLib() {
             if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
             if (pdfjsLoadPromise) return pdfjsLoadPromise;
-            pdfjsLoadPromise = new Promise((resolve, reject) => {
-                const script = document.createElement('script');
-                script.src = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
-                script.async = true;
-                script.onload = () => {
-                    if (window.pdfjsLib) {
-                        window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-                            'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
-                        resolve(window.pdfjsLib);
-                    } else {
-                        reject(new Error('pdfjsLib unavailable'));
-                    }
-                };
-                script.onerror = () => reject(new Error('pdf.js CDN load failed'));
-                document.head.appendChild(script);
-            });
+            pdfjsLoadPromise = (async () => {
+                for (const base of PDFJS_CDN_BASES) {
+                    try {
+                        await loadScriptUrl(`${base}/build/pdf.min.js`);
+                        if (window.pdfjsLib) {
+                            activePdfjsBase = base;
+                            window.pdfjsLib.GlobalWorkerOptions.workerSrc = `${base}/build/pdf.worker.min.js`;
+                            return window.pdfjsLib;
+                        }
+                    } catch (_) {}
+                }
+                pdfjsLoadPromise = null;
+                throw new Error('pdf.js CDN 均加载失败');
+            })();
             return pdfjsLoadPromise;
         }
 
+        function buildPdfDocumentOptions(arrayBuffer) {
+            return {
+                data: new Uint8Array(arrayBuffer.slice(0)),
+                useSystemFonts: true,
+                cMapUrl: `${activePdfjsBase}/cmaps/`,
+                cMapPacked: true,
+                standardFontDataUrl: `${activePdfjsBase}/standard_fonts/`
+            };
+        }
+
         async function extractTextFromPdfWithFallback(arrayBuffer) {
-            // 优先使用标准 pdf.js 提取（兼容 Word/WPS/手机导出的各类中英文字体 PDF）
+            // 优先使用标准 pdf.js（带 CMap 中文编码表，完整提取中英文 PDF 文字）
             try {
                 const pdfjs = await loadPdfJsLib();
-                const loadingTask = pdfjs.getDocument({
-                    data: new Uint8Array(arrayBuffer.slice(0)),
-                    useSystemFonts: true
-                });
+                const loadingTask = pdfjs.getDocument(buildPdfDocumentOptions(arrayBuffer));
                 const pdf = await loadingTask.promise;
                 const pages = [];
                 for (let p = 1; p <= pdf.numPages; p++) {
