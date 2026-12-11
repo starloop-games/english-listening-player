@@ -1373,10 +1373,10 @@
                 <!-- 方式 B：拍照 / 截图识卷 -->
                 <div id="ipanel-photo" class="hidden">
                     <label for="exam-photo-input" class="upload-dropzone" style="display:block; position:relative;">
-                        <input id="exam-photo-input" type="file" accept="image/*" style="position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; z-index:-1;" onchange="handlePhotoUpload(event)">
+                        <input id="exam-photo-input" type="file" accept="image/*" multiple style="position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; z-index:-1;" onchange="handlePhotoUpload(event)">
                         <div class="upload-icon">📸</div>
-                        <div id="upload-photo-title" class="upload-main-txt">点击拍照或选择试卷截图</div>
-                        <div class="upload-sub-txt">需在“🏠 家庭口令 → 高级选项”配置支持识图的 AI 密钥（如 Gemini）</div>
+                        <div id="upload-photo-title" class="upload-main-txt">点击拍照或选择试卷照片（支持多选）</div>
+                        <div id="upload-photo-sub" class="upload-sub-txt">内置阿里云百炼视觉识图，直接拍纸质卷子或选多张截图即可</div>
                     </label>
                 </div>
 
@@ -1885,7 +1885,7 @@ create table if not exists listening_shares (
 
         const state = {
             config: initConfig,
-            backend: { checked: false, aiReady: false, cloudReady: false, ttsReady: false, dailyLimit: 10 },
+            backend: { checked: false, aiReady: false, visionReady: false, cloudReady: false, ttsReady: false, ttsProvider: null, dailyLimit: 10 },
             library: initBundle.library,
             currentExamId: initBundle.currentRecord.id,
             currentExamTitle: initBundle.currentRecord.title,
@@ -2537,6 +2537,7 @@ create table if not exists listening_shares (
                         state.backend = {
                             checked: true,
                             aiReady: Boolean(data.aiReady),
+                            visionReady: Boolean(data.visionReady),
                             cloudReady: Boolean(data.cloudReady),
                             ttsReady: Boolean(data.ttsReady),
                             ttsProvider: data.ttsProvider || null,
@@ -3049,11 +3050,32 @@ JSON 格式要求如下：
 3. 如果是短文理解题，先生成一个 id 为“短文朗读”的 item 放整篇短文，再依次生成后面每个问题的 item。
 4. 绝不能把参考答案放进 items 的 speak 字段里。`;
 
-        async function parseWithConfiguredAi({ text = '', imageBase64 = '', imageMime = 'image/jpeg' }) {
-            // 优先：用户未填自备 Key 且非图片 OCR，直接走后台自带 DeepSeek（每人每天限 10 次）
+        async function parseWithConfiguredAi({ text = '', imageBase64 = '', imageMime = 'image/jpeg', images = [] }) {
+            const imageList = Array.isArray(images) && images.length > 0
+                ? images
+                : (imageBase64 ? [`data:${imageMime};base64,${imageBase64}`] : []);
+
+            // 1. 优先：用户未填自备 Key，且传了图片（扫描 PDF / 手机拍照），走后台阿里云百炼视觉识图
+            if (!hasPersonalAiKey() && imageList.length > 0 && state.backend.visionReady) {
+                const res = await fetch('/api/ai-parse', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text, images: imageList })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data?.error || `后台视觉识图失败 (${res.status})`);
+                }
+                if (typeof data.remaining === 'number') {
+                    showToast(`📸 百炼视觉识卷完成（今日剩余 ${data.remaining}/${data.limit} 次）`);
+                }
+                return parseAiJsonOutput(JSON.stringify(data.result));
+            }
+
+            // 2. 优先：用户未填自备 Key 且为纯文本，走后台自带 DeepSeek（每人每天限 10 次）
             if (!hasPersonalAiKey() && state.backend.aiReady) {
-                if (imageBase64) {
-                    throw new Error('后台自带的 DeepSeek 仅支持 Word/PDF/文本；拍照识图可在“🏠 家庭口令 → 高级选项”填写个人 Gemini Key');
+                if (imageList.length > 0) {
+                    throw new Error('后台尚未配置阿里云百炼 Key，暂不支持云端识图；可在“🏠 家庭口令 → 高级选项”填写个人 Gemini Key');
                 }
                 const res = await fetch('/api/ai-parse', {
                     method: 'POST',
@@ -3219,6 +3241,65 @@ JSON 格式要求如下：
             if (file) processDocFile(file);
         }
 
+        function compressImageFileToDataUrl(file, maxWidth = 1400, quality = 0.82) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('读取图片失败'));
+                reader.onload = () => {
+                    const img = new Image();
+                    img.onerror = () => resolve(reader.result);
+                    img.onload = () => {
+                        try {
+                            let w = img.naturalWidth || img.width;
+                            let h = img.naturalHeight || img.height;
+                            if (w > maxWidth) {
+                                h = Math.round((h * maxWidth) / w);
+                                w = maxWidth;
+                            }
+                            const canvas = document.createElement('canvas');
+                            canvas.width = w;
+                            canvas.height = h;
+                            const ctx = canvas.getContext('2d');
+                            ctx.fillStyle = '#ffffff';
+                            ctx.fillRect(0, 0, w, h);
+                            ctx.drawImage(img, 0, 0, w, h);
+                            resolve(canvas.toDataURL('image/jpeg', quality));
+                        } catch (_) {
+                            resolve(reader.result);
+                        }
+                    };
+                    img.src = reader.result;
+                };
+                reader.readAsDataURL(file);
+            });
+        }
+
+        async function renderPdfToImages(arrayBuffer, maxPages = 6, titleEl = null) {
+            const pdfjs = await loadPdfJsLib();
+            const pdf = await pdfjs.getDocument({
+                data: new Uint8Array(arrayBuffer.slice(0)),
+                useSystemFonts: true
+            }).promise;
+            const total = Math.min(pdf.numPages, maxPages);
+            const images = [];
+            for (let p = 1; p <= total; p++) {
+                if (titleEl) titleEl.textContent = `🖼️ 检测到扫描件 PDF，正在转换第 ${p}/${total} 页图片...`;
+                const page = await pdf.getPage(p);
+                const baseVp = page.getViewport({ scale: 1 });
+                const scale = Math.min(2.0, Math.max(1.2, 1300 / Math.max(baseVp.width, 1)));
+                const viewport = page.getViewport({ scale });
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.round(viewport.width);
+                canvas.height = Math.round(viewport.height);
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                await page.render({ canvasContext: ctx, viewport }).promise;
+                images.push(canvas.toDataURL('image/jpeg', 0.82));
+            }
+            return { images, totalPages: pdf.numPages };
+        }
+
         async function processDocFile(file) {
             const titleEl = document.getElementById('upload-file-title');
             const name = (file.name || '').toLowerCase();
@@ -3231,10 +3312,11 @@ JSON 格式要求如下：
                 const head = new Uint8Array(buf.slice(0, 8));
                 const isPdfMagic = head.length >= 4 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46; // %PDF
                 const isZipMagic = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04; // PK..
+                const isPdf = name.endsWith('.pdf') || mime.includes('pdf') || isPdfMagic;
 
                 let rawText = '';
                 let sourceType = '文档';
-                if (name.endsWith('.pdf') || mime.includes('pdf') || isPdfMagic) {
+                if (isPdf) {
                     sourceType = 'PDF';
                     titleEl.textContent = `⏳ 正在解析 PDF 文字：${file.name}...`;
                     rawText = await extractTextFromPdfWithFallback(buf);
@@ -3250,9 +3332,28 @@ JSON 格式要求如下：
                     return;
                 }
 
+                // 如果 PDF 没有文字层（纯图片扫描件），自动转成图片送百炼视觉 AI 识别！
                 if (!rawText || !rawText.trim()) {
+                    if (isPdf && (state.backend.visionReady || hasPersonalAiKey())) {
+                        const { images, totalPages } = await renderPdfToImages(buf, 6, titleEl);
+                        if (totalPages > 6) {
+                            showToast(`扫描件共 ${totalPages} 页，已自动识别前 6 页`);
+                        }
+                        titleEl.textContent = `🤖 AI 视觉正在识别这 ${images.length} 页扫描卷，约需 10~20 秒...`;
+                        const aiResult = await parseWithConfiguredAi({ images });
+                        state.pendingDraft = {
+                            title: aiResult.title || baseTitle,
+                            sourceType: '扫描PDF·AI',
+                            sections: aiResult.sections,
+                            answerText: aiResult.answerText || '原卷未附带参考答案'
+                        };
+                        document.getElementById('import-exam-title').value = state.pendingDraft.title;
+                        renderPreviewCard();
+                        titleEl.textContent = `✅ 扫描 PDF 识别完成：${file.name}`;
+                        return;
+                    }
                     titleEl.textContent = '⚠️ 未提取到可选文字（可能是纯图片扫描件）';
-                    showToast('该文件为纯图片扫描件，请截图后切换到“📸 拍照识卷”导入');
+                    showToast('该文件为纯图片扫描件，请切换到“📸 拍照识卷”或检查百炼配置');
                     return;
                 }
 
@@ -3280,52 +3381,45 @@ JSON 格式要求如下：
             }
         }
 
-        function handlePhotoUpload(event) {
-            const file = event.target.files && event.target.files[0];
+        async function handlePhotoUpload(event) {
+            const files = Array.from(event.target.files || []).slice(0, 6);
             event.target.value = '';
-            if (!file) return;
+            if (files.length === 0) return;
 
-            if (!isAiConfigured()) {
-                showToast('拍照识卷需要先在“⚙️ 云端与AI”配置 Gemini API Key');
+            if (!state.backend.visionReady && !hasPersonalAiKey()) {
+                showToast('拍照识卷需要后台配置阿里云百炼 Key 或在高级选项填 Gemini Key');
                 closeImportModal();
                 openSettingsModal();
                 return;
             }
 
             const titleEl = document.getElementById('upload-photo-title');
-            titleEl.textContent = `🤖 AI 正在识别图片中的听力题目...`;
+            titleEl.textContent = `🖼️ 正在压缩 ${files.length} 张试卷照片...`;
 
-            const reader = new FileReader();
-            reader.onload = async () => {
-                try {
-                    const dataUrl = reader.result;
-                    const commaIdx = dataUrl.indexOf(',');
-                    const base64 = dataUrl.slice(commaIdx + 1);
-                    const mime = file.type || 'image/jpeg';
-
-                    const aiResult = await parseWithConfiguredAi({
-                        imageBase64: base64,
-                        imageMime: mime
-                    });
-
-                    const now = new Date();
-                    const fallbackTitle = `拍照识卷_${now.getMonth() + 1}月${now.getDate()}日`;
-                    state.pendingDraft = {
-                        title: aiResult.title || fallbackTitle,
-                        sourceType: '拍照AI',
-                        sections: aiResult.sections,
-                        answerText: aiResult.answerText || '原图未附带参考答案'
-                    };
-                    document.getElementById('import-exam-title').value = state.pendingDraft.title;
-                    renderPreviewCard();
-                    titleEl.textContent = `✅ 拍照识卷成功！可在下方核对保存`;
-                } catch (err) {
-                    console.error('Photo OCR error:', err);
-                    titleEl.textContent = '❌ 图片识别失败，请检查 AI 配置或网络';
-                    showToast(err && err.message ? err.message : '拍照识卷失败');
+            try {
+                const images = [];
+                for (let i = 0; i < files.length; i++) {
+                    images.push(await compressImageFileToDataUrl(files[i], 1400, 0.82));
                 }
-            };
-            reader.readAsDataURL(file);
+                titleEl.textContent = `🤖 AI 正在识别 ${images.length} 张照片中的听力题目，约需 10~20 秒...`;
+
+                const aiResult = await parseWithConfiguredAi({ images });
+                const now = new Date();
+                const fallbackTitle = `拍照识卷_${now.getMonth() + 1}月${now.getDate()}日`;
+                state.pendingDraft = {
+                    title: aiResult.title || fallbackTitle,
+                    sourceType: '拍照AI',
+                    sections: aiResult.sections,
+                    answerText: aiResult.answerText || '原图未附带参考答案'
+                };
+                document.getElementById('import-exam-title').value = state.pendingDraft.title;
+                renderPreviewCard();
+                titleEl.textContent = `✅ 拍照识卷成功！可在下方核对保存`;
+            } catch (err) {
+                console.error('Photo OCR error:', err);
+                titleEl.textContent = '❌ 图片识别失败，请确保照片清晰并重试';
+                showToast(err && err.message ? err.message : '拍照识卷失败');
+            }
         }
 
         async function parseFromPasteBox() {

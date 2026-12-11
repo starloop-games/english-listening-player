@@ -1,4 +1,4 @@
-const AI_SYSTEM_PROMPT = `你是一位专业的英语听力试卷结构化助手。请从用户提供的试卷内容中提取出听力朗读内容与参考答案，并严格输出合法的 JSON 对象（不要输出任何 markdown 标记或额外解释）。
+const AI_SYSTEM_PROMPT = `你是一位专业的英语听力试卷结构化助手。请从用户提供的试卷内容（或试卷扫描图/照片）中提取出听力朗读内容与参考答案，并严格输出合法的 JSON 对象（不要输出任何 markdown 标记或额外解释）。
 JSON 格式要求如下：
 {
   "title": "试卷标题",
@@ -22,7 +22,7 @@ JSON 格式要求如下：
 }
 注意：
 1. 仔细阅读试卷顶部的中文考试说明（如“每个单词读两遍，间隔3秒”、“短文整篇读两遍，再依次读问题”），把对应的 repeat（重复次数）、gap（遍间秒数）、pause（答题停顿秒数）准确填入每道题。
-2. 如果是对话题（包含 A 和 B 以及问题 Q），请把整组对话和问题合并为同一个 item，保留 A: / B: / Q: 前缀。
+2. 如果是对话题（包含 A 和 B / W 和 M / Woman 和 Man 以及问题 Q），请把整组对话和问题合并为同一个 item，保留 A: / B: / Q: 前缀。
 3. 如果是短文理解题，先生成一个 id 为“短文朗读”的 item 放整篇短文，再依次生成后面每个问题的 item。
 4. 绝不能把参考答案放进 items 的 speak 字段里。`;
 
@@ -81,12 +81,18 @@ async function getAndIncrementDailyUsage(ip, limit) {
     };
 }
 
-export async function onRequestPost({ request, env }) {
-    const apiKey = (env.DEEPSEEK_API_KEY || '').trim();
-    if (!apiKey) {
-        return jsonResp({ error: '后台尚未配置 DEEPSEEK_API_KEY 环境变量' }, 503);
+function extractJsonFromModelText(rawOut) {
+    let cleaned = String(rawOut || '').trim();
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+        cleaned = cleaned.slice(firstBrace, lastBrace + 1);
     }
+    return JSON.parse(cleaned);
+}
 
+export async function onRequestPost({ request, env }) {
     const dailyLimit = Math.max(1, parseInt(env.DAILY_AI_LIMIT || '10', 10) || 10);
     const clientIp =
         request.headers.get('CF-Connecting-IP') ||
@@ -100,12 +106,95 @@ export async function onRequestPost({ request, env }) {
         return jsonResp({ error: '请求体不是有效的 JSON' }, 400);
     }
 
+    const images = Array.isArray(body?.images)
+        ? body.images.filter(s => typeof s === 'string' && s.startsWith('data:image/')).slice(0, 6)
+        : [];
     const text = String(body?.text || '').trim();
-    if (!text) {
-        return jsonResp({ error: '请提供需要识别的试卷文本内容' }, 400);
+
+    if (images.length === 0 && !text) {
+        return jsonResp({ error: '请提供需要识别的试卷文本或图片' }, 400);
     }
     if (text.length > 30000) {
         return jsonResp({ error: '单次提交文本过长（超过 30000 字），请分段导入' }, 400);
+    }
+
+    // 视觉识图模式：复用阿里云百炼 DASHSCOPE_API_KEY + qwen-vl-plus
+    if (images.length > 0) {
+        const dashKey = (env.DASHSCOPE_API_KEY || '').trim();
+        if (!dashKey) {
+            return jsonResp({ error: '后台尚未配置 DASHSCOPE_API_KEY，无法使用云端识图' }, 503);
+        }
+
+        const quota = await getAndIncrementDailyUsage(clientIp, dailyLimit);
+        if (!quota.allowed) {
+            return jsonResp(
+                {
+                    error: `今日 AI 识卷次数已用完（${quota.used}/${quota.limit}），明天 0 点自动恢复`,
+                    used: quota.used,
+                    limit: quota.limit,
+                    remaining: 0
+                },
+                429
+            );
+        }
+
+        const vlModel = (env.DASHSCOPE_VL_MODEL || 'qwen-vl-plus').trim();
+        const userParts = images.map(imgUrl => ({
+            type: 'image_url',
+            image_url: { url: imgUrl }
+        }));
+        userParts.push({
+            type: 'text',
+            text: text
+                ? `请结合以下提示识别这 ${images.length} 张英语听力试卷图片，按要求严格输出 JSON：\n${text}`
+                : `请仔细识别这 ${images.length} 张英语听力试卷图片中的所有听力原稿、题目与参考答案，按系统要求严格输出纯 JSON。`
+        });
+
+        try {
+            const res = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${dashKey}`
+                },
+                body: JSON.stringify({
+                    model: vlModel,
+                    temperature: 0.1,
+                    messages: [
+                        { role: 'system', content: AI_SYSTEM_PROMPT },
+                        { role: 'user', content: userParts }
+                    ]
+                })
+            });
+
+            if (!res.ok) {
+                const errTxt = await res.text();
+                return jsonResp({ error: `百炼视觉识图错误 (${res.status}): ${errTxt.slice(0, 140)}` }, 502);
+            }
+
+            const data = await res.json();
+            const rawOut = data?.choices?.[0]?.message?.content || '';
+            const parsed = extractJsonFromModelText(rawOut);
+            if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+                return jsonResp({ error: '未能在图片中识别出有效的英文听力题目，请确保图片清晰且包含听力原文' }, 422);
+            }
+
+            return jsonResp({
+                ok: true,
+                result: parsed,
+                used: quota.used,
+                limit: quota.limit,
+                remaining: quota.remaining
+            });
+        } catch (e) {
+            return jsonResp({ error: `图片识卷失败：${e?.message || '请稍后重试'}` }, 500);
+        }
+    }
+
+    // 文本模式：走 DeepSeek
+    const apiKey = (env.DEEPSEEK_API_KEY || '').trim();
+    if (!apiKey) {
+        return jsonResp({ error: '后台尚未配置 DEEPSEEK_API_KEY 环境变量' }, 503);
     }
 
     const quota = await getAndIncrementDailyUsage(clientIp, dailyLimit);
@@ -148,8 +237,7 @@ export async function onRequestPost({ request, env }) {
 
         const data = await res.json();
         const rawOut = data?.choices?.[0]?.message?.content || '';
-        const cleaned = rawOut.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-        const parsed = JSON.parse(cleaned);
+        const parsed = extractJsonFromModelText(rawOut);
 
         if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
             return jsonResp({ error: 'AI 未能提取出有效的听力题目结构' }, 422);
