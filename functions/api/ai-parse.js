@@ -138,7 +138,10 @@ export async function onRequestPost({ request, env }) {
             );
         }
 
-        const vlModel = (env.DASHSCOPE_VL_MODEL || 'qwen-vl-plus').trim();
+        const candidateModels = env.DASHSCOPE_VL_MODEL
+            ? [env.DASHSCOPE_VL_MODEL.trim()]
+            : ['qwen3-vl-plus', 'qwen3-vl-flash', 'qwen-vl-max', 'qwen3.5-plus'];
+
         const userParts = images.map(imgUrl => ({
             type: 'image_url',
             image_url: { url: imgUrl }
@@ -151,29 +154,46 @@ export async function onRequestPost({ request, env }) {
         });
 
         try {
-            const res = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${dashKey}`
-                },
-                body: JSON.stringify({
-                    model: vlModel,
-                    temperature: 0.1,
-                    messages: [
-                        { role: 'system', content: AI_SYSTEM_PROMPT },
-                        { role: 'user', content: userParts }
-                    ]
-                })
-            });
+            let lastErr = '';
+            let rawOut = '';
+            let usedModel = '';
 
-            if (!res.ok) {
+            for (const vlModel of candidateModels) {
+                const res = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${dashKey}`
+                    },
+                    body: JSON.stringify({
+                        model: vlModel,
+                        temperature: 0.1,
+                        messages: [
+                            { role: 'system', content: AI_SYSTEM_PROMPT },
+                            { role: 'user', content: userParts }
+                        ]
+                    })
+                });
+
+                if (res.ok) {
+                    const data = await res.json();
+                    rawOut = data?.choices?.[0]?.message?.content || '';
+                    usedModel = vlModel;
+                    break;
+                }
+
                 const errTxt = await res.text();
-                return jsonResp({ error: `百炼视觉识图错误 (${res.status}): ${errTxt.slice(0, 140)}` }, 502);
+                lastErr = `${vlModel} (${res.status}): ${errTxt.slice(0, 140)}`;
+                // 如果是 404 model_not_found，继续尝试下一个候选视觉模型
+                if (res.status !== 404 && !errTxt.includes('model_not_found')) {
+                    return jsonResp({ error: `百炼视觉识图错误 ${lastErr}` }, 502);
+                }
             }
 
-            const data = await res.json();
-            const rawOut = data?.choices?.[0]?.message?.content || '';
+            if (!usedModel) {
+                return jsonResp({ error: `百炼视觉模型均不可用：${lastErr}` }, 502);
+            }
+
             const parsed = extractJsonFromModelText(rawOut);
             if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
                 return jsonResp({ error: '未能在图片中识别出有效的英文听力题目，请确保图片清晰且包含听力原文' }, 422);
@@ -182,6 +202,7 @@ export async function onRequestPost({ request, env }) {
             return jsonResp({
                 ok: true,
                 result: parsed,
+                model: usedModel,
                 used: quota.used,
                 limit: quota.limit,
                 remaining: quota.remaining
