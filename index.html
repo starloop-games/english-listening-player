@@ -1873,13 +1873,142 @@ create table if not exists listening_shares (
         }
 
         // ============================================================
-        // 3. 全局单 Audio 实例 & 手机端预解锁 & 男女分角色语音引擎
+        // 3. 全局单 Audio 实例复用 + iPadOS 通道解锁/保活 + 预加载队列 + 语音引擎
         // ============================================================
-        const sharedAudio = new Audio();
+        if (!window.globalPlayer) {
+            window.globalPlayer = new Audio();
+        }
+        const sharedAudio = window.globalPlayer;
+        sharedAudio.playsInline = true;
+        sharedAudio.setAttribute('playsinline', '');
+        sharedAudio.setAttribute('webkit-playsinline', '');
         sharedAudio.preload = 'auto';
+
         const SILENT_WAV_URI = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
         let audioCtx = null;
+        let keepAliveOsc = null;
+        let keepAliveGain = null;
+        let audioUnlockedOnce = false;
+
+        // 后台静默预加载缓存（ttsUrl -> blobUrl），最多缓存 40 条防 iPad 内存溢出
+        const MAX_AUDIO_BLOB_CACHE = 40;
+        const audioBlobCache = new Map();
+        const audioPrefetchInflight = new Map();
+
+        function setAudioBlobCache(key, blobUrl) {
+            if (audioBlobCache.has(key)) {
+                const old = audioBlobCache.get(key);
+                if (old !== blobUrl) {
+                    try { URL.revokeObjectURL(old); } catch (_) {}
+                }
+                audioBlobCache.delete(key);
+            }
+            audioBlobCache.set(key, blobUrl);
+            while (audioBlobCache.size > MAX_AUDIO_BLOB_CACHE) {
+                const oldestKey = audioBlobCache.keys().next().value;
+                const oldestVal = audioBlobCache.get(oldestKey);
+                audioBlobCache.delete(oldestKey);
+                try { URL.revokeObjectURL(oldestVal); } catch (_) {}
+            }
+        }
+
+        function buildBackendTtsUrl(chunk) {
+            const isAzure = state.backend.ttsProvider === 'azure';
+            return `/api/tts?text=${encodeURIComponent(chunk.text)}&mode=${encodeURIComponent(state.voiceMode)}&role=${encodeURIComponent(chunk.role || 'N')}${isAzure ? `&rate=${encodeURIComponent(state.speed)}` : ''}`;
+        }
+
+        function prefetchAudioUrl(url) {
+            if (!url) return Promise.resolve(null);
+            if (audioBlobCache.has(url)) return Promise.resolve(audioBlobCache.get(url));
+            if (audioPrefetchInflight.has(url)) return audioPrefetchInflight.get(url);
+
+            const task = fetch(url, { cache: 'force-cache' })
+                .then(res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.blob();
+                })
+                .then(blob => {
+                    if (!blob || blob.size < 100) throw new Error('EMPTY_AUDIO_BLOB');
+                    const blobUrl = URL.createObjectURL(blob);
+                    setAudioBlobCache(url, blobUrl);
+                    return blobUrl;
+                })
+                .catch(() => null)
+                .finally(() => {
+                    audioPrefetchInflight.delete(url);
+                });
+
+            audioPrefetchInflight.set(url, task);
+            return task;
+        }
+
+        /**
+         * 后台静默预加载队列：
+         * 播放第 N 句时，提前拉取并缓存第 N+1、N+2 句（支持自动跨题预加载），实现 0 毫秒衔接。
+         */
+        function prefetchUpcomingAudio(questionIdx, chunkIdx) {
+            if (!state.backend.ttsReady || !Array.isArray(state.queue) || state.queue.length === 0) return;
+
+            const upcoming = [];
+            let q = questionIdx;
+            let c = chunkIdx + 1;
+
+            while (upcoming.length < 2 && q < state.queue.length) {
+                const qItem = state.queue[q];
+                if (!qItem) break;
+                const qChunks = splitIntoRoleSentences(qItem.speak || qItem.display);
+                while (c < qChunks.length && upcoming.length < 2) {
+                    upcoming.push(qChunks[c]);
+                    c++;
+                }
+                q++;
+                c = 0;
+            }
+
+            upcoming.forEach(nextChunk => {
+                const url = buildBackendTtsUrl(nextChunk);
+                prefetchAudioUrl(url);
+            });
+        }
+
+        function startAudioKeepAlive() {
+            try {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContextClass) return;
+                if (!audioCtx) audioCtx = new AudioContextClass();
+                if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+                if (keepAliveOsc) return;
+
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(1, audioCtx.currentTime);
+                gain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                keepAliveOsc = osc;
+                keepAliveGain = gain;
+            } catch (e) {}
+        }
+
+        function stopAudioKeepAlive() {
+            try {
+                if (keepAliveOsc) {
+                    keepAliveOsc.stop();
+                    keepAliveOsc.disconnect();
+                }
+            } catch (e) {}
+            try {
+                if (keepAliveGain) {
+                    keepAliveGain.disconnect();
+                }
+            } catch (e) {}
+            keepAliveOsc = null;
+            keepAliveGain = null;
+        }
+
         const initConfig = loadConfig();
         const initBundle = getInitialExamState();
 
@@ -1922,15 +2051,15 @@ create table if not exists listening_shares (
             sharedAudio.playbackRate = activeAudioRate;
         });
 
-        function unlockAudioChannel() {
+        function unlockAudioChannel(forceSilentWav = true) {
+            // 1. iPadOS Safari 16.4+ 音频会话声明为 playback，避免受侧边静音开关影响
             try {
-                sharedAudio.pause();
-                sharedAudio.src = SILENT_WAV_URI;
-                sharedAudio.muted = false;
-                const p = sharedAudio.play();
-                if (p && typeof p.catch === 'function') p.catch(() => {});
+                if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
+                    navigator.audioSession.type = 'playback';
+                }
             } catch (e) {}
 
+            // 2. 同步初始化并唤醒全局 AudioContext
             try {
                 const AudioContextClass = window.AudioContext || window.webkitAudioContext;
                 if (AudioContextClass) {
@@ -1938,6 +2067,39 @@ create table if not exists listening_shares (
                     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
                 }
             } catch (e) {}
+
+            // 3. 在用户手势回调中用全局单 Audio 播放极短静音 WAV 完成通道解锁
+            if (forceSilentWav || !audioUnlockedOnce) {
+                try {
+                    const shouldInterrupt = !state.isPlaying || state.isPaused || !audioUnlockedOnce;
+                    if (shouldInterrupt) {
+                        sharedAudio.pause();
+                        sharedAudio.src = SILENT_WAV_URI;
+                        sharedAudio.muted = false;
+                        const p = sharedAudio.play();
+                        if (p && typeof p.then === 'function') {
+                            p.then(() => { audioUnlockedOnce = true; }).catch(() => {});
+                        } else {
+                            audioUnlockedOnce = true;
+                        }
+                    }
+                } catch (e) {}
+            }
+        }
+
+        function bindTouchAudioUnlock() {
+            const ids = ['btn-play-pause'];
+            const selectors = ['.btn-nav', '.btn-quick'];
+            const unlockOnTouch = () => unlockAudioChannel(false);
+            ids.forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('touchstart', unlockOnTouch, { passive: true });
+            });
+            selectors.forEach(sel => {
+                document.querySelectorAll(sel).forEach(el => {
+                    el.addEventListener('touchstart', unlockOnTouch, { passive: true });
+                });
+            });
         }
 
         /**
@@ -2125,15 +2287,62 @@ create table if not exists listening_shares (
             }
         }
 
-        function speakWithBrowserVoice(chunk, token) {
-            return new Promise((resolve, reject) => {
-                if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
-                    return reject(new Error('ABORTED'));
-                }
+        function ensureBrowserVoicesReady(timeoutMs = 1200) {
+            return new Promise(resolve => {
                 try {
                     if (typeof window.speechSynthesis === 'undefined' || !window.speechSynthesis) {
-                        return reject(new Error('NO_SYNTH'));
+                        resolve([]);
+                        return;
                     }
+                    const current = window.speechSynthesis.getVoices() || [];
+                    if (current.length > 0) {
+                        resolve(current);
+                        return;
+                    }
+                    let done = false;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        clearInterval(poll);
+                        try { window.speechSynthesis.removeEventListener('voiceschanged', onChanged); } catch (_) {}
+                        resolve(window.speechSynthesis.getVoices() || []);
+                    };
+                    const onChanged = () => {
+                        const list = window.speechSynthesis.getVoices() || [];
+                        if (list.length > 0) finish();
+                    };
+                    try { window.speechSynthesis.addEventListener('voiceschanged', onChanged); } catch (_) {}
+                    const poll = setInterval(onChanged, 80);
+                    const timer = setTimeout(finish, timeoutMs);
+                } catch (e) {
+                    resolve([]);
+                }
+            });
+        }
+
+        async function speakWithBrowserVoice(chunk, token) {
+            if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
+                throw new Error('ABORTED');
+            }
+            if (typeof window.speechSynthesis === 'undefined' || !window.speechSynthesis) {
+                throw new Error('NO_SYNTH');
+            }
+
+            // 先清空 iPad Safari 可能残留的 speechSynthesis 僵尸队列
+            try { window.speechSynthesis.cancel(); } catch (_) {}
+
+            // 确保 getVoices() 列表加载非空后再触发 speak()
+            const voices = await ensureBrowserVoicesReady(1200);
+            if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
+                throw new Error('ABORTED');
+            }
+            if (!voices || voices.length === 0) {
+                throw new Error('NO_VOICES');
+            }
+
+            return new Promise((resolve, reject) => {
+                try {
                     window.speechSynthesis.cancel();
                     const utter = new SpeechSynthesisUtterance(chunk.text);
                     const picked = pickSystemVoiceForRole(chunk.role);
@@ -2195,11 +2404,30 @@ create table if not exists listening_shares (
          * 3. 最终回退有道词典与系统默认语音，永不失声。
          */
         async function speakRoleChunk(chunk, token) {
+            await ensureBackendStatus();
+            if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
+                throw new Error('ABORTED');
+            }
+
             if (state.backend.ttsReady) {
                 const isAzure = state.backend.ttsProvider === 'azure';
-                const ttsUrl = `/api/tts?text=${encodeURIComponent(chunk.text)}&mode=${encodeURIComponent(state.voiceMode)}&role=${encodeURIComponent(chunk.role || 'N')}${isAzure ? `&rate=${encodeURIComponent(state.speed)}` : ''}`;
+                const ttsUrl = buildBackendTtsUrl(chunk);
                 try {
-                    await playUrlOnSharedAudio(ttsUrl, token, 9000, !isAzure);
+                    // 优先直接命中内存预加载的 Blob URL（0ms 衔接，无网络等待）
+                    let playSrc = audioBlobCache.get(ttsUrl) || null;
+                    if (!playSrc && audioPrefetchInflight.has(ttsUrl)) {
+                        playSrc = await audioPrefetchInflight.get(ttsUrl);
+                        if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
+                            throw new Error('ABORTED');
+                        }
+                    }
+                    if (!playSrc) {
+                        playSrc = (await prefetchAudioUrl(ttsUrl)) || ttsUrl;
+                        if (token !== state.playbackToken || !state.isPlaying || state.isPaused) {
+                            throw new Error('ABORTED');
+                        }
+                    }
+                    await playUrlOnSharedAudio(playSrc, token, 9000, !isAzure);
                     return;
                 } catch (e) {
                     if (e.message === 'ABORTED') throw e;
@@ -2391,11 +2619,15 @@ create table if not exists listening_shares (
                 }
 
                 state.phase = 'speaking';
+                stopAudioKeepAlive();
                 for (let i = 0; i < chunks.length; i++) {
                     if (token !== state.playbackToken || !state.isPlaying || state.isPaused) return;
 
                     state.activeChunkIdx = i;
                     updateCardUI();
+
+                    // 播放第 N 句的同时，后台静默预加载第 N+1、N+2 句（支持跨题预加载）
+                    prefetchUpcomingAudio(state.currentIndex, i);
 
                     const chunk = chunks[i];
                     let roleHint = '';
@@ -2411,7 +2643,7 @@ create table if not exists listening_shares (
                     await speakRoleChunk(chunk, token);
 
                     if (i < chunks.length - 1) {
-                        await waitWithToken(300, token);
+                        await waitWithToken(260, token);
                     }
                 }
 
@@ -2474,6 +2706,8 @@ create table if not exists listening_shares (
 
         function stopAudioAndTimers() {
             clearInterval(state.timerId);
+            stopAudioKeepAlive();
+            sharedAudio.onplaying = null;
             sharedAudio.onended = null;
             sharedAudio.onerror = null;
             try { sharedAudio.pause(); } catch (e) {}
@@ -2495,9 +2729,12 @@ create table if not exists listening_shares (
         function startCountdown(ms, onComplete) {
             clearInterval(state.timerId);
             if (ms <= 0) {
+                stopAudioKeepAlive();
                 onComplete();
                 return;
             }
+            // 倒计时停顿期间维持极微弱静音振荡器保活，防止 iPadOS 回收音频通道导致下一遍/下一题静音
+            startAudioKeepAlive();
             state.totalMs = ms;
             state.remainingMs = ms;
 
@@ -2512,11 +2749,13 @@ create table if not exists listening_shares (
             state.timerId = setInterval(() => {
                 if (!state.isPlaying || state.isPaused) {
                     clearInterval(state.timerId);
+                    stopAudioKeepAlive();
                     return;
                 }
                 state.remainingMs -= 100;
                 if (state.remainingMs <= 0) {
                     clearInterval(state.timerId);
+                    stopAudioKeepAlive();
                     document.getElementById('progress-bar').style.width = '0%';
                     onComplete();
                 } else {
@@ -2528,6 +2767,16 @@ create table if not exists listening_shares (
         // ============================================================
         // 5. 界面渲染与基础控制
         // ============================================================
+        let backendDetectPromise = null;
+
+        function ensureBackendStatus() {
+            if (state.backend.checked) return Promise.resolve(state.backend);
+            if (!backendDetectPromise) {
+                backendDetectPromise = detectBackendServices();
+            }
+            return backendDetectPromise;
+        }
+
         async function detectBackendServices() {
             try {
                 const res = await fetch('/api/status', { cache: 'no-store' });
@@ -2560,6 +2809,11 @@ create table if not exists listening_shares (
                     foot.textContent = '支持男女分角色对话 · AI智能识卷 · 家庭云同步';
                 }
             }
+            // 后台就绪后静默预加载当前首题前 2 句，点击播放立刻秒出声
+            if (state.backend.ttsReady && state.queue.length > 0) {
+                prefetchUpcomingAudio(state.currentIndex, -1);
+            }
+            return state.backend;
         }
 
         function refreshBackendStatusTexts() {
@@ -2585,7 +2839,7 @@ create table if not exists listening_shares (
             }
         }
 
-        async function init() {
+        function init() {
             persistLibraryToStorage();
             rebuildQueue();
             renderSectionTabs();
@@ -2593,22 +2847,21 @@ create table if not exists listening_shares (
             updateSyncStatusBadge();
             updateCardUI();
             setupDragAndDrop();
+            bindTouchAudioUnlock();
 
-            await detectBackendServices();
-
-            // 如果通过 #share=XXXXXX 分享码链接打开，自动领取该套卷子
-            if (window.location.hash && window.location.hash.startsWith('#share=')) {
-                const code = decodeURIComponent(window.location.hash.slice(7)).trim().toUpperCase();
-                history.replaceState(null, '', window.location.pathname + window.location.search);
-                if (code) {
-                    await claimExamByShareCode(code);
+            // 非阻塞异步探测后台状态，确保首屏 0 阻塞秒开
+            ensureBackendStatus().then(async () => {
+                if (window.location.hash && window.location.hash.startsWith('#share=')) {
+                    const code = decodeURIComponent(window.location.hash.slice(7)).trim().toUpperCase();
+                    history.replaceState(null, '', window.location.pathname + window.location.search);
+                    if (code) {
+                        await claimExamByShareCode(code);
+                    }
                 }
-            }
-
-            // 如果已配置家庭口令且云端就绪，启动时静默拉取自己家专属题库
-            if (isSupabaseConfigured()) {
-                pullLibraryFromSupabase(true);
-            }
+                if (isSupabaseConfigured()) {
+                    pullLibraryFromSupabase(true);
+                }
+            });
         }
 
         function hasPersonalSupabase() {
@@ -2729,6 +2982,9 @@ create table if not exists listening_shares (
             updateCardUI();
             setStatus('已切换大题，点击下方开始播报', '待机', false);
             document.getElementById('progress-bar').style.width = '0%';
+            if (state.backend.ttsReady && state.queue.length > 0) {
+                prefetchUpcomingAudio(0, -1);
+            }
         }
 
         function updateCardUI() {
@@ -3960,6 +4216,9 @@ JSON 格式要求如下：
             updateCardUI();
             setStatus(`已载入《${record.title}》共 ${state.queue.length} 题`, '就绪', false);
             document.getElementById('progress-bar').style.width = '0%';
+            if (state.backend.ttsReady && state.queue.length > 0) {
+                prefetchUpcomingAudio(0, -1);
+            }
 
             if (notify) showToast(`已切换到：${record.title}`);
         }
